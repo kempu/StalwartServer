@@ -1,0 +1,66 @@
+From 80b9a24bde4163a5d18d13ed8d7cbd260f6a3ef4 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:19:42 +0200
+Subject: [PATCH 23/23] imap: a string holding CR or LF is sent as a literal
+
+IMAP responses write mailbox names, ACL identifiers, quota roots and
+similar values as quoted strings, escaping only '"' and '\'. A value
+holding CR or LF was written as it is, which ends the response line:
+whatever followed reached the client as response lines of their own.
+A mailbox name may hold both (JMAP Mailbox/set accepts them), and a
+client that enabled UTF8=ACCEPT receives the name unencoded, so a user
+could name a mailbox they shared so that listing it injected arbitrary
+untagged and tagged responses into another user's session (a fake
+EXISTS, a forged tagged OK or NO for the command in flight, a BYE).
+
+Such a value is now sent as a literal, which carries any bytes and is
+read by length. Every other value is written as before.
+
+This is upstream's fix from v1.2.1, adapted to 0.16.27. Its notes list
+it under IMAP fixes, not security.
+---
+ crates/imap-proto/src/protocol/mod.rs | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/crates/imap-proto/src/protocol/mod.rs b/crates/imap-proto/src/protocol/mod.rs
+index d3f4dab..4b37705 100644
+--- a/crates/imap-proto/src/protocol/mod.rs
++++ b/crates/imap-proto/src/protocol/mod.rs
+@@ -199,6 +199,11 @@ pub trait ImapResponse {
+ }
+ 
+ pub fn quoted_string(buf: &mut Vec<u8>, text: &str) {
++    // A quoted string cannot carry CR or LF: written as they are, they would end the line,
++    // and whatever followed them would reach the client as response lines of its own.
++    if text.bytes().any(|ch| ch == b'\r' || ch == b'\n') {
++        return literal_string(buf, text.as_bytes());
++    }
+     buf.push(b'"');
+     for &c in text.as_bytes() {
+         if c == b'\\' || c == b'"' {
+@@ -822,6 +827,22 @@ mod tests {
+     use crate::protocol::{ObjectId, SerializeResponse};
+     use types::id::Id;
+ 
++    #[test]
++    fn quoted_string_never_carries_a_line_break() {
++        // A name holding CR or LF, such as a mailbox another user shared, is sent as a
++        // literal, so it can never end the response line and start one of its own.
++        for (text, expected) in [
++            ("Inbox", "\"Inbox\""),
++            ("a\"b\\c", "\"a\\\"b\\\\c\""),
++            ("x\r\n* 3 EXISTS", "{13}\r\nx\r\n* 3 EXISTS"),
++            ("x\ny", "{3}\r\nx\ny"),
++        ] {
++            let mut buf = Vec::new();
++            super::quoted_string(&mut buf, text);
++            assert_eq!(String::from_utf8(buf).unwrap(), expected, "{text:?}");
++        }
++    }
++
+     #[test]
+     fn serialize_error_uses_command_tag() {
+         for (error, expected) in [
+-- 
+2.52.0
+
