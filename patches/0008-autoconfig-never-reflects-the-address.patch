@@ -1,0 +1,482 @@
+From 8997827643cdb18dd9e0319e2cc12aa021adb55e Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:52:39 +0200
+Subject: [PATCH 08/23] autoconfig: never reflect the requested address into a
+ response
+
+The client-configuration endpoints answer without authentication, on
+the server's own origin, and wrote what the request supplied into an
+XML document verbatim:
+
+- /mail/config-v1.1.xml, /.well-known/mail-v1.xml and
+  /.well-known/autoconfig/mail/config-v1.1.xml put the emailaddress
+  query parameter, lowercased and nothing else, into the response five
+  times, and the text after its '@' into an attribute;
+- /autodiscover/autodiscover.xml put the posted EMailAddress, which
+  only had to contain an '@', into the response three times.
+
+An address carrying markup therefore produced a document of the
+attacker's choosing, served as application/xml from the server's
+origin, where a browser runs an XHTML script element in it: a link to
+the first endpoint was a reflected cross-site script against the web
+admin and account pages on the same origin.
+
+The address is now parsed with sanitize_email, as everywhere else an
+address is accepted. Legacy autoconfig writes only the sanitized
+domain (the server's own host when there is none) and leaves the
+username as the %EMAILADDRESS% placeholder the client fills in, and
+autodiscover refuses a request whose address is not one and XML-escapes
+the address it writes. Every client-configuration response (including
+the PACC document and autodiscover.json) is also sent with
+X-Content-Type-Options: nosniff and Content-Security-Policy:
+default-src 'none'; sandbox, so no response from these endpoints can
+run script whatever it contains.
+
+This is upstream's fix from v1.0.0 (whose notes list it only as
+"multiple bug and security fixes"), adapted to 0.16.27.
+---
+ .../src/network/autoconfig/autodiscover.rs    |  62 ++++-
+ .../network/autoconfig/legacy_autoconfig.rs   | 213 +++++++++++-------
+ crates/http-proto/src/response.rs             |  11 +
+ crates/http/src/request.rs                    |  32 ++-
+ 4 files changed, 224 insertions(+), 94 deletions(-)
+
+diff --git a/crates/common/src/network/autoconfig/autodiscover.rs b/crates/common/src/network/autoconfig/autodiscover.rs
+index 741eae3..59770ad 100644
+--- a/crates/common/src/network/autoconfig/autodiscover.rs
++++ b/crates/common/src/network/autoconfig/autodiscover.rs
+@@ -7,10 +7,11 @@
+ use crate::{Server, manager::application::Resource};
+ use quick_xml::Reader;
+ use quick_xml::XmlVersion;
++use quick_xml::escape::escape;
+ use quick_xml::events::Event;
+ use registry::schema::{enums::ServiceProtocol, structs::Service};
+ use std::{borrow::Cow, fmt::Write};
+-use utils::map::vec_map::VecMap;
++use utils::{map::vec_map::VecMap, sanitize_email};
+ 
+ impl Server {
+     pub async fn handle_autodiscover_request(
+@@ -89,6 +90,8 @@ fn build_autodiscover_response(
+     default_host: &str,
+     services: &VecMap<ServiceProtocol, Service>,
+ ) -> String {
++    let emailaddress = escape(emailaddress);
++
+     // Build XML response
+     let mut config = String::with_capacity(1024);
+     let _ = writeln!(&mut config, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+@@ -266,9 +269,9 @@ fn parse_autodiscover_request(bytes: &[u8]) -> Result<AutodiscoverRequest, Strin
+         }
+     }
+ 
+-    match email {
+-        Some(email) if email.contains('@') => Ok(AutodiscoverRequest {
+-            email: email.trim().to_lowercase(),
++    match email.as_deref().and_then(sanitize_email) {
++        Some(email) => Ok(AutodiscoverRequest {
++            email,
+             response_schema,
+         }),
+         _ => Err(format!(
+@@ -445,4 +448,55 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn autodiscover_never_reflects_markup() {
++        const OUTLOOK: &str =
++            "http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a";
++        let request = |email: &str| {
++            format!(
++                "<Autodiscover><Request><EMailAddress>{email}</EMailAddress>\
++                 <AcceptableResponseSchema>{OUTLOOK}</AcceptableResponseSchema>\
++                 </Request></Autodiscover>"
++            )
++        };
++
++        // Whatever the posted address carries, the response holds no markup from it: an
++        // address that does not parse is refused, and one that does is written escaped.
++        for hostile in [
++            "&lt;html:script xmlns:html=&quot;http://www.w3.org/1999/xhtml&quot;&gt;alert(1)&lt;/html:script&gt;@example.com",
++            "user@example.com&lt;/LoginName&gt;&lt;x&gt;",
++            "user@&lt;x&gt;.example.com",
++            "<![CDATA[<x>@example.com]]>",
++            "a<x>b@example.com",
++            "o'neil@example.com",
++        ] {
++            if let Ok(parsed) = super::parse_autodiscover_request(request(hostile).as_bytes()) {
++                let response = super::build_autodiscover_response(
++                    &parsed.email,
++                    "mail.example.org",
++                    &Default::default(),
++                );
++                assert!(!response.contains("<x>"), "{hostile}: {response}");
++                assert!(!response.contains("script"), "{hostile}: {response}");
++                assert!(!response.contains('\''), "{hostile}: {response}");
++            }
++        }
++
++        // A valid address may still carry characters that are markup in XML; they are escaped.
++        let response = super::build_autodiscover_response(
++            "o'neil&co@example.com",
++            "mail.example.org",
++            &Default::default(),
++        );
++        assert!(
++            response.contains("o&apos;neil&amp;co@example.com"),
++            "{response}"
++        );
++        assert!(!response.contains("o'neil&co"), "{response}");
++        assert_eq!(
++            utils::sanitize_email("O'Neil&Co@Example.com").as_deref(),
++            Some("o'neil&co@example.com")
++        );
++    }
+ }
+diff --git a/crates/common/src/network/autoconfig/legacy_autoconfig.rs b/crates/common/src/network/autoconfig/legacy_autoconfig.rs
+index 2f2e2cb..229cb19 100644
+--- a/crates/common/src/network/autoconfig/legacy_autoconfig.rs
++++ b/crates/common/src/network/autoconfig/legacy_autoconfig.rs
+@@ -5,101 +5,158 @@
+  */
+ 
+ use crate::{Server, manager::application::Resource};
+-use registry::schema::enums::ServiceProtocol;
++use registry::schema::{enums::ServiceProtocol, structs::Service};
+ use std::fmt::Write;
+-use utils::url_params::UrlParams;
++use utils::{map::vec_map::VecMap, sanitize_email, url_params::UrlParams};
+ 
+ impl Server {
+     pub async fn handle_autoconfig_request(
+         &self,
+         uri: Option<&str>,
+     ) -> trc::Result<Resource<Vec<u8>>> {
+-        // Obtain parameters
+-        let params = UrlParams::new(uri);
+-        let emailaddress_param = params
+-            .get("emailaddress")
+-            .unwrap_or_default()
+-            .to_lowercase();
+-        let default_host = &self.core.network.server_name;
+-        let (emailaddress, domain) = if let Some((_, domain)) = emailaddress_param.rsplit_once('@')
+-        {
+-            (emailaddress_param.as_str(), domain)
+-        } else {
+-            ("%EMAILADDRESS%", default_host.as_str())
++        Ok(Resource::new(
++            "application/xml; charset=utf-8",
++            build_autoconfig_response(
++                UrlParams::new(uri).get("emailaddress"),
++                &self.core.network.server_name,
++                &self.core.network.info.services,
++            )
++            .into_bytes(),
++        ))
++    }
++}
++
++fn build_autoconfig_response(
++    emailaddress: Option<&str>,
++    default_host: &str,
++    services: &VecMap<ServiceProtocol, Service>,
++) -> String {
++    let email = emailaddress.and_then(sanitize_email);
++    let domain = email
++        .as_deref()
++        .and_then(|email| email.rsplit_once('@'))
++        .map_or(default_host, |(_, domain)| domain);
++
++    // Build XML response
++    let mut config = String::with_capacity(1024);
++    config.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
++    config.push_str("<clientConfig version=\"1.1\">\n");
++    let _ = writeln!(&mut config, "\t<emailProvider id=\"{domain}\">");
++    let _ = writeln!(&mut config, "\t\t<domain>{domain}</domain>");
++    let _ = writeln!(&mut config, "\t\t<displayName>{domain}</displayName>");
++    let _ = writeln!(
++        &mut config,
++        "\t\t<displayShortName>{domain}</displayShortName>"
++    );
++    for (protocol, service) in services {
++        let (protocol, tag, ports) = match protocol {
++            ServiceProtocol::Smtp => ("smtp", "outgoingServer", [587, 465]),
++            ServiceProtocol::Imap => ("imap", "incomingServer", [143, 993]),
++            ServiceProtocol::Pop3 => ("pop3", "incomingServer", [110, 995]),
++            _ => continue,
++        };
++        for (is_tls, port) in ports.into_iter().enumerate() {
++            if is_tls == 1 || service.cleartext {
++                let server_name = service.hostname.as_deref().unwrap_or(default_host);
++                let _ = writeln!(&mut config, "\t\t<{tag} type=\"{protocol}\">");
++                let _ = writeln!(&mut config, "\t\t\t<hostname>{server_name}</hostname>");
++                let _ = writeln!(&mut config, "\t\t\t<port>{port}</port>");
++                let _ = writeln!(
++                    &mut config,
++                    "\t\t\t<socketType>{}</socketType>",
++                    if is_tls == 1 { "SSL" } else { "STARTTLS" }
++                );
++                let _ = writeln!(&mut config, "\t\t\t<username>%EMAILADDRESS%</username>");
++                let _ = writeln!(
++                    &mut config,
++                    "\t\t\t<authentication>password-cleartext</authentication>"
++                );
++                let _ = writeln!(&mut config, "\t\t</{tag}>");
++            }
++        }
++    }
++
++    config.push_str("\t</emailProvider>\n");
++
++    for (protocol, service) in services {
++        let (tag, protocol, url) = match protocol {
++            ServiceProtocol::Carddav => ("addressBook", "carddav", "card"),
++            ServiceProtocol::Caldav => ("calendar", "caldav", "cal"),
++            ServiceProtocol::Webdav => ("fileShare", "webdav", "file"),
++            _ => continue,
+         };
++        let server_name = service.hostname.as_deref().unwrap_or(default_host);
+ 
+-        // Build XML response
+-        let mut config = String::with_capacity(1024);
+-        config.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+-        config.push_str("<clientConfig version=\"1.1\">\n");
+-        let _ = writeln!(&mut config, "\t<emailProvider id=\"{domain}\">");
+-        let _ = writeln!(&mut config, "\t\t<domain>{domain}</domain>");
+-        let _ = writeln!(&mut config, "\t\t<displayName>{emailaddress}</displayName>");
++        let _ = writeln!(&mut config, "\t<{tag} type=\"{protocol}\">");
++        let _ = writeln!(&mut config, "\t\t<username>%EMAILADDRESS%</username>");
+         let _ = writeln!(
+             &mut config,
+-            "\t\t<displayShortName>{domain}</displayShortName>"
++            "\t\t<authentication>http-basic</authentication>"
+         );
+-        for (protocol, service) in &self.core.network.info.services {
+-            let (protocol, tag, ports) = match protocol {
+-                ServiceProtocol::Smtp => ("smtp", "outgoingServer", [587, 465]),
+-                ServiceProtocol::Imap => ("imap", "incomingServer", [143, 993]),
+-                ServiceProtocol::Pop3 => ("pop3", "incomingServer", [110, 995]),
+-                _ => continue,
+-            };
+-            for (is_tls, port) in ports.into_iter().enumerate() {
+-                if is_tls == 1 || service.cleartext {
+-                    let server_name = service.hostname.as_deref().unwrap_or(default_host);
+-                    let _ = writeln!(&mut config, "\t\t<{tag} type=\"{protocol}\">");
+-                    let _ = writeln!(&mut config, "\t\t\t<hostname>{server_name}</hostname>");
+-                    let _ = writeln!(&mut config, "\t\t\t<port>{port}</port>");
+-                    let _ = writeln!(
+-                        &mut config,
+-                        "\t\t\t<socketType>{}</socketType>",
+-                        if is_tls == 1 { "SSL" } else { "STARTTLS" }
+-                    );
+-                    let _ = writeln!(&mut config, "\t\t\t<username>{emailaddress}</username>");
+-                    let _ = writeln!(
+-                        &mut config,
+-                        "\t\t\t<authentication>password-cleartext</authentication>"
+-                    );
+-                    let _ = writeln!(&mut config, "\t\t</{tag}>");
+-                }
+-            }
+-        }
++        let _ = writeln!(
++            &mut config,
++            "\t\t<serverURL>https://{server_name}/dav/{url}</serverURL>"
++        );
++        let _ = writeln!(&mut config, "\t</{tag}>");
++    }
++
++    let _ = writeln!(
++        &mut config,
++        "\t<clientConfigUpdate url=\"https://autoconfig.{domain}/mail/config-v1.1.xml\"></clientConfigUpdate>"
++    );
++    config.push_str("</clientConfig>\n");
+ 
+-        config.push_str("\t</emailProvider>\n");
++    config
++}
+ 
+-        for (protocol, service) in &self.core.network.info.services {
+-            let (tag, protocol, url) = match protocol {
+-                ServiceProtocol::Carddav => ("addressBook", "carddav", "card"),
+-                ServiceProtocol::Caldav => ("calendar", "caldav", "cal"),
+-                ServiceProtocol::Webdav => ("fileShare", "webdav", "file"),
+-                _ => continue,
+-            };
+-            let server_name = service.hostname.as_deref().unwrap_or(default_host);
++#[cfg(test)]
++mod tests {
++    use super::build_autoconfig_response;
++    use registry::schema::{enums::ServiceProtocol, structs::Service};
++    use utils::map::vec_map::VecMap;
+ 
+-            let _ = writeln!(&mut config, "\t<{tag} type=\"{protocol}\">");
+-            let _ = writeln!(&mut config, "\t\t<username>{emailaddress}</username>");
+-            let _ = writeln!(
+-                &mut config,
+-                "\t\t<authentication>http-basic</authentication>"
+-            );
+-            let _ = writeln!(
+-                &mut config,
+-                "\t\t<serverURL>https://{server_name}/dav/{url}</serverURL>"
++    #[test]
++    fn autoconfig_never_reflects_the_query() {
++        let services: VecMap<ServiceProtocol, Service> = [ServiceProtocol::Imap]
++            .into_iter()
++            .map(|protocol| {
++                (
++                    protocol,
++                    Service {
++                        hostname: None,
++                        cleartext: false,
++                    },
++                )
++            })
++            .collect();
++
++        // A well-formed address names its domain, and nothing else from the query.
++        let response =
++            build_autoconfig_response(Some("Jane.Doe@Example.COM"), "mail.example.org", &services);
++        assert!(response.contains("<emailProvider id=\"example.com\">"));
++        assert!(response.contains("<username>%EMAILADDRESS%</username>"));
++        assert!(!response.contains("jane"));
++
++        // Markup in the address, in either part, is never written; the server's own host
++        // stands in for a domain that does not parse.
++        for hostile in [
++            "<html:script xmlns:html=\"http://www.w3.org/1999/xhtml\">alert(1)</html:script>@example.com",
++            "user@example.com\"><html:script>alert(1)</html:script>",
++            "user@<x>.example.com",
++            "a&b@example.com\"",
++        ] {
++            let response = build_autoconfig_response(Some(hostile), "mail.example.org", &services);
++            assert!(!response.contains("script"), "{hostile}: {response}");
++            assert!(!response.contains("<x>"), "{hostile}: {response}");
++            assert!(!response.contains("a&b"), "{hostile}: {response}");
++            assert!(
++                response.contains("<emailProvider id=\"mail.example.org\">")
++                    || response.contains("<emailProvider id=\"example.com\">"),
++                "{hostile}: {response}"
+             );
+-            let _ = writeln!(&mut config, "\t</{tag}>");
+         }
+ 
+-        let _ = writeln!(
+-            &mut config,
+-            "\t<clientConfigUpdate url=\"https://autoconfig.{domain}/mail/config-v1.1.xml\"></clientConfigUpdate>"
+-        );
+-        config.push_str("</clientConfig>\n");
+-
+-        Ok(Resource::new(
+-            "application/xml; charset=utf-8",
+-            config.into_bytes(),
+-        ))
++        let response = build_autoconfig_response(None, "mail.example.org", &services);
++        assert!(response.contains("<emailProvider id=\"mail.example.org\">"));
+     }
+ }
+diff --git a/crates/http-proto/src/response.rs b/crates/http-proto/src/response.rs
+index 112aa8f..e08d0e8 100644
+--- a/crates/http-proto/src/response.rs
++++ b/crates/http-proto/src/response.rs
+@@ -204,6 +204,17 @@ impl HttpResponse {
+         self
+     }
+ 
++    pub fn with_sandbox_policy(mut self) -> Self {
++        self.builder = self
++            .builder
++            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
++            .header(
++                header::CONTENT_SECURITY_POLICY,
++                "default-src 'none'; sandbox",
++            );
++        self
++    }
++
+     pub fn size(&self) -> usize {
+         match &self.body {
+             HttpResponseBody::Text(value) => value.len(),
+diff --git a/crates/http/src/request.rs b/crates/http/src/request.rs
+index 7a031f2..1e6f306 100644
+--- a/crates/http/src/request.rs
++++ b/crates/http/src/request.rs
+@@ -364,6 +364,7 @@ impl ParseHttp for Server {
+                         .into_bytes(),
+                     )
+                     .into_http_response()
++                    .with_sandbox_policy()
+                     .with_cors_unrestricted());
+                 }
+                 ("mail-v1.xml", &Method::GET) => {
+@@ -374,7 +375,7 @@ impl ParseHttp for Server {
+                     return self
+                         .handle_autoconfig_request(req.uri().query())
+                         .await
+-                        .map(|resource| resource.into_http_response());
++                        .map(|resource| resource.into_http_response().with_sandbox_policy());
+                 }
+                 ("autoconfig", &Method::GET)
+                     if path.next().unwrap_or_default() == "mail"
+@@ -384,10 +385,14 @@ impl ParseHttp for Server {
+                     self.is_http_anonymous_request_allowed(session.remote_ip)
+                         .await?;
+ 
+-                    return self
+-                        .handle_autoconfig_request(req.uri().query())
+-                        .await
+-                        .map(|resource| resource.into_http_response().with_cors_unrestricted());
++                    return self.handle_autoconfig_request(req.uri().query()).await.map(
++                        |resource| {
++                            resource
++                                .into_http_response()
++                                .with_sandbox_policy()
++                                .with_cors_unrestricted()
++                        },
++                    );
+                 }
+                 (_, &Method::OPTIONS) => {
+                     return Ok(HttpResponse::new(StatusCode::NO_CONTENT).with_cors_unrestricted());
+@@ -494,7 +499,7 @@ impl ParseHttp for Server {
+                     return self
+                         .handle_autoconfig_request(req.uri().query())
+                         .await
+-                        .map(|resource| resource.into_http_response());
++                        .map(|resource| resource.into_http_response().with_sandbox_policy());
+                 }
+             }
+             "calendar" => {
+@@ -544,7 +549,7 @@ impl ParseHttp for Server {
+                             fetch_body(&mut req, 8192, session.session_id).await,
+                         )
+                         .await
+-                        .map(|resource| resource.into_http_response());
++                        .map(|resource| resource.into_http_response().with_sandbox_policy());
+                 } else if document_name.eq_ignore_ascii_case("autodiscover.json") {
+                     // Limit anonymous requests
+                     self.is_http_anonymous_request_allowed(session.remote_ip)
+@@ -557,11 +562,14 @@ impl ParseHttp for Server {
+                     return self
+                         .handle_autodiscover_v2_request(req.uri().query(), path_email.as_deref())
+                         .await
+-                        .map(|result| match result {
+-                            Ok(resource) => resource.into_http_response(),
+-                            Err(err) => HttpResponse::new(StatusCode::BAD_REQUEST)
+-                                .with_content_type("application/json; charset=utf-8")
+-                                .with_text_body(err),
++                        .map(|result| {
++                            match result {
++                                Ok(resource) => resource.into_http_response(),
++                                Err(err) => HttpResponse::new(StatusCode::BAD_REQUEST)
++                                    .with_content_type("application/json; charset=utf-8")
++                                    .with_text_body(err),
++                            }
++                            .with_sandbox_policy()
+                         });
+                 }
+             }
+-- 
+2.52.0
+
