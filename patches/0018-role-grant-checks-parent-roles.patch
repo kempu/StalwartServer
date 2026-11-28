@@ -1,0 +1,73 @@
+From 8bffbd91a1e8d65cdfc7e901dad25ef776a81378 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:09:05 +0200
+Subject: [PATCH 18/23] registry: a role manager cannot grant through a role's
+ parent roles
+
+Creating or changing a role checked that the caller holds every
+permission the role lists itself, but not the permissions of the roles
+it inherits from (roleIds). Someone allowed to manage roles, who is
+not allowed to grant a permission, could therefore create a role that
+inherits from a role holding it (an administrator role, say), and give
+themselves, or anyone, every permission that role holds.
+
+The check now resolves the whole inheritance chain first, the role's
+own permissions and those of every role it inherits from, directly or
+not, and requires the caller to hold all of it. A parent role that does
+not exist is refused as an invalid foreign key on roleIds.
+
+This is upstream's fix from v1.2.0, adapted to 0.16.27.
+---
+ crates/jmap/src/registry/mapping/principal.rs | 24 +++++++++++++++----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/crates/jmap/src/registry/mapping/principal.rs b/crates/jmap/src/registry/mapping/principal.rs
+index 30a5ff2..b812f5d 100644
+--- a/crates/jmap/src/registry/mapping/principal.rs
++++ b/crates/jmap/src/registry/mapping/principal.rs
+@@ -10,7 +10,7 @@ use common::{
+     auth::{AccessToken, Permissions, PermissionsGroup, permissions::BuildPermissions},
+ };
+ use directory::core::secret::{hash_secret, is_password_hash};
+-use jmap_proto::error::set::SetError;
++use jmap_proto::error::set::{SetError, SetErrorType};
+ use registry::{schema::structs::TaskStatus, types::datetime::UTCDateTime};
+ use registry::{
+     schema::{
+@@ -345,15 +345,29 @@ pub(crate) async fn validate_role(
+             || old_role.disabled_permissions != role.disabled_permissions
+             || old_role.role_ids != role.role_ids
+     }) {
+-        Ok(access_token
+-            .can_grant_permissions(
++        // What the role grants includes what every role it inherits from grants, so the
++        // caller must hold all of that, not only the permissions listed on the role itself.
++        let permissions = match server
++            .add_role_permissions(
+                 PermissionsGroup {
+                     enabled: Permissions::from_permission(role.enabled_permissions.as_slice()),
+                     disabled: Permissions::from_permission(role.disabled_permissions.as_slice()),
+                     merge: false,
+-                }
+-                .finalize(),
++                },
++                role.role_ids.iter().map(|id| id.document_id()),
+             )
++            .await
++        {
++            Ok(permissions) => permissions,
++            Err(err) if err.matches(trc::EventType::Auth(trc::AuthEvent::Error)) => {
++                return Ok(Err(
++                    SetError::new(SetErrorType::InvalidForeignKey).with_property(Property::RoleIds)
++                ));
++            }
++            Err(err) => return Err(err.caused_by(trc::location!())),
++        };
++        Ok(access_token
++            .can_grant_permissions(permissions.finalize())
+             .map(|_| ObjectResponse::default())
+             .map_err(build_set_error))
+     } else {
+-- 
+2.52.0
+
