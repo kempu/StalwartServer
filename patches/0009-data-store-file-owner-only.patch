@@ -1,0 +1,124 @@
+From e27ad65e186bf71abb8b9ae374733d0665101117 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:53:19 +0200
+Subject: [PATCH 09/23] registry: write the data store settings readable by
+ their owner only
+
+The data store settings file (config.json) holds the data store's
+credentials, a database password for PostgreSQL. When the server
+wrote it (the setup wizard, or a change to the data store through the
+registry) it used tokio::fs::write, which creates the file with the
+process umask, usually 0644, and leaves the mode of an existing file
+as it was: readable by every local user.
+
+The file is now opened with mode 0600 and, when it already existed, set
+to 0600 before it is written, so after any write by the server it is
+readable by its owner only. Reading it is unchanged.
+
+This is upstream's fix from v1.0.1, adapted to 0.16.27.
+---
+ crates/store/src/registry/local.rs | 79 +++++++++++++++++++++++++++---
+ 1 file changed, 71 insertions(+), 8 deletions(-)
+
+diff --git a/crates/store/src/registry/local.rs b/crates/store/src/registry/local.rs
+index 85d091a..5435435 100644
+--- a/crates/store/src/registry/local.rs
++++ b/crates/store/src/registry/local.rs
+@@ -6,9 +6,16 @@
+ 
+ use crate::{RegistryStore, RegistryStoreInner, Store};
+ use registry::schema::structs::DataStore;
+-use std::{net::IpAddr, path::PathBuf};
++use std::{io, net::IpAddr, path::PathBuf};
++use tokio::{fs::OpenOptions, io::AsyncWriteExt};
+ use utils::snowflake::SnowflakeIdGenerator;
+ 
++#[cfg(unix)]
++use std::{fs::Permissions, os::unix::fs::PermissionsExt};
++
++#[cfg(unix)]
++const DATA_STORE_FILE_MODE: u32 = 0o600;
++
+ pub(crate) enum RegistryInit {
+     Ok(DataStore),
+     Err(String),
+@@ -96,13 +103,69 @@ impl RegistryStore {
+                 .caused_by(trc::location!())
+                 .reason(err)
+         })?;
+-        tokio::fs::write(&self.0.local_path, json_text)
++        let write_error = |err: io::Error| {
++            trc::EventType::Registry(trc::RegistryEvent::LocalWriteError)
++                .into_err()
++                .caused_by(trc::location!())
++                .reason(err)
++        };
++        let mut options = OpenOptions::new();
++        options.write(true).create(true).truncate(true);
++        #[cfg(unix)]
++        options.mode(DATA_STORE_FILE_MODE);
++        let mut file = options
++            .open(&self.0.local_path)
++            .await
++            .map_err(write_error)?;
++        #[cfg(unix)]
++        let _ = file
++            .set_permissions(Permissions::from_mode(DATA_STORE_FILE_MODE))
++            .await;
++        file.write_all(json_text.as_bytes())
++            .await
++            .map_err(write_error)?;
++        file.flush().await.map_err(write_error)
++    }
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::DATA_STORE_FILE_MODE;
++    use crate::{RegistryStore, RegistryStoreInner};
++    use registry::schema::structs::DataStore;
++    use std::{os::unix::fs::PermissionsExt, sync::Arc};
++
++    #[tokio::test]
++    async fn data_store_file_is_private_to_its_owner() {
++        let dir = std::env::temp_dir().join(format!(
++            "stalwart-data-store-mode-{}-{}",
++            std::process::id(),
++            rand::random::<u64>()
++        ));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("config.json");
++        let registry = RegistryStore(Arc::new(RegistryStoreInner::new(path.clone())));
++        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
++
++        // Created: never readable by anyone but the owner, whatever the umask.
++        registry
++            .write_data_store(&DataStore::default())
++            .await
++            .unwrap();
++        assert_eq!(mode(), DATA_STORE_FILE_MODE);
++
++        // Rewritten: a file that was readable by others before is made private.
++        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
++        registry
++            .write_data_store(&DataStore::default())
+             .await
+-            .map_err(|err| {
+-                trc::EventType::Registry(trc::RegistryEvent::LocalWriteError)
+-                    .into_err()
+-                    .caused_by(trc::location!())
+-                    .reason(err)
+-            })
++            .unwrap();
++        assert_eq!(mode(), DATA_STORE_FILE_MODE);
++        assert_eq!(
++            serde_json::from_str::<DataStore>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
++            DataStore::default()
++        );
++
++        std::fs::remove_dir_all(&dir).unwrap();
+     }
+ }
+-- 
+2.52.0
+
