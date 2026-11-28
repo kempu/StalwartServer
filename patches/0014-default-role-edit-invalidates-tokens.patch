@@ -1,0 +1,98 @@
+From bed99671a13e5ec151ac612b9a5bddda7156dafc Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:58:55 +0200
+Subject: [PATCH 14/23] cache: editing a default role invalidates the access
+ tokens that use it
+
+A cached access token holds the permissions its account's roles grant.
+Editing a role invalidated the tokens of the accounts linked to that
+role, and followed roles nested in it upwards. But an account or group
+that takes the default role set (a user with roles "User" or "Admin",
+a group with default roles) is not linked to those roles, so editing a
+default role, or a role nested in one, invalidated none of their
+tokens: every such account kept the permissions it had before the
+change, a permission just removed included, until its token left the
+cache for another reason or the server restarted.
+
+When an edited role, or a role it is nested in, is one of the default
+roles (user, group, tenant administrator or administrator), every
+cached access token and HTTP authentication is now dropped, on each
+cluster node, so the next request rebuilds its permissions from the
+roles as they now are.
+
+This is upstream's fix from v1.0.3, adapted to 0.16.27.
+---
+ crates/common/src/cache/invalidate.rs | 16 +++++++++++++++-
+ crates/common/src/network/security.rs |  8 ++++++++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/crates/common/src/cache/invalidate.rs b/crates/common/src/cache/invalidate.rs
+index 84f7061..a6e6b95 100644
+--- a/crates/common/src/cache/invalidate.rs
++++ b/crates/common/src/cache/invalidate.rs
+@@ -309,7 +309,11 @@ impl Server {
+                             }
+                             // SPDX-SnippetEnd
+                             ObjectType::Role => {
+-                                role_ids.push(linked_object.id().document_id());
++                                let parent_id = linked_object.id().document_id();
++                                if self.core.network.security.is_default_role(parent_id) {
++                                    changes.insert(CacheInvalidation::Role(parent_id));
++                                }
++                                role_ids.push(parent_id);
+                             }
+                             _ => {}
+                         }
+@@ -363,6 +367,7 @@ impl Server {
+     pub async fn invalidate_local_caches(&self, changes: &[CacheInvalidation]) {
+         let cache = &self.inner.cache;
+         let mut negative_emails: AHashSet<(u32, u32)> = AHashSet::new();
++        let mut default_role_changed = false;
+ 
+         for change in changes {
+             match change {
+@@ -400,6 +405,7 @@ impl Server {
+                 }
+                 CacheInvalidation::Role(id) => {
+                     cache.roles.remove(id);
++                    default_role_changed |= self.core.network.security.is_default_role(*id);
+                 }
+                 CacheInvalidation::List(id) => {
+                     cache.lists.remove(id);
+@@ -438,6 +444,14 @@ impl Server {
+             }
+         }
+ 
++        // An account or group with no roles of its own takes the default role set, and is not
++        // linked to those roles, so no change above names it. When a default role changes,
++        // every cached access token may hold permissions it no longer grants.
++        if default_role_changed {
++            cache.access_tokens.clear();
++            cache.http_auth.clear();
++        }
++
+         if !negative_emails.is_empty() {
+             cache.emails_negative.retain(|key| {
+                 !negative_emails.contains(&(key.domain_id, hash_local_part(&key.local_part)))
+diff --git a/crates/common/src/network/security.rs b/crates/common/src/network/security.rs
+index 7ca0306..d0f3a47 100644
+--- a/crates/common/src/network/security.rs
++++ b/crates/common/src/network/security.rs
+@@ -212,6 +212,14 @@ impl Security {
+             BlockReason::Manual | BlockReason::Other => None,
+         }
+     }
++
++    pub fn is_default_role(&self, role_id: u32) -> bool {
++        let contains = |ids: &[Id]| ids.iter().any(|id| id.document_id() == role_id);
++        contains(&self.default_role_ids_user)
++            || contains(&self.default_role_ids_group)
++            || contains(&self.default_role_ids_tenant)
++            || contains(&self.default_role_ids_admin)
++    }
+ }
+ 
+ impl Server {
+-- 
+2.52.0
+
