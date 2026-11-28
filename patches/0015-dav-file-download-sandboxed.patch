@@ -1,0 +1,41 @@
+From 43e3962790299c2334d7434b69f7291f5ffd8a55 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:59:39 +0200
+Subject: [PATCH 15/23] dav: serve a stored file so that it cannot run script
+ on the server's origin
+
+A file downloaded from /dav/file/ is served with the media type it was
+uploaded with and no other protection. Anyone who can write a file a
+person can read, for example in a folder shared with them, could
+upload an HTML or SVG file; opened in a browser, it ran its scripts on
+the server's own origin, where the web admin and account pages and
+their sessions live.
+
+A file is now served (GET and HEAD, whole or in part) with
+X-Content-Type-Options: nosniff and Content-Security-Policy:
+default-src 'none'; sandbox. The browser still shows or downloads it,
+but in a sandboxed, unique origin with no script and nothing loaded.
+WebDAV clients ignore both headers.
+
+This is upstream's fix from v1.1.1, adapted to 0.16.27.
+---
+ crates/dav/src/file/get.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/dav/src/file/get.rs b/crates/dav/src/file/get.rs
+index 934aa49..c4f89dc 100644
+--- a/crates/dav/src/file/get.rs
++++ b/crates/dav/src/file/get.rs
+@@ -138,7 +138,8 @@ impl FileGetRequestHandler for Server {
+             .with_content_type(content_type.unwrap_or("application/octet-stream"))
+             .with_etag(etag)
+             .with_last_modified(last_modified)
+-            .with_accept_ranges();
++            .with_accept_ranges()
++            .with_sandbox_policy();
+ 
+         if is_head {
+             return Ok(response.with_content_length(size));
+-- 
+2.52.0
+
