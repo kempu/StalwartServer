@@ -1,0 +1,108 @@
+From dd16eab28a2a5de3e080b53490608d55eda1712c Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:55:35 +0200
+Subject: [PATCH 11/23] jmap: refuse an upload to an account the caller has no
+ access to
+
+The upload endpoint (POST /jmap/upload/{accountId}/) took the account
+id from the path and stored the blob for that account without checking
+that the caller has anything to do with it, and charged the upload to
+that account's temporary upload quota. Any authenticated user, in any
+tenant, could fill an arbitrary account's upload quota and so stop its
+owner from uploading until the quota window passed.
+
+The endpoint now refuses, before reading the body, an account id the
+caller has no access to. It accepts the caller's own account, a group
+they are a member of, any account for a holder of the impersonate
+permission, and an account that has shared something with them.
+
+This deviates from upstream. Upstream's fix (v1.0.2, unchanged up to
+v1.2.1) requires membership, as Blob/upload does, which also refuses a
+person a calendar, mailbox or address book was shared with. Clients
+upload into the account that owns the shared object, an attachment to
+an event in a calendar shared with write access goes to the calendar
+owner's account, so membership alone breaks them. This build keeps
+them working.
+
+What remains: a person someone shared something with can still upload
+into that sharer's account, and so consume the sharer's temporary
+upload quota (the same bounded quota any upload is charged to). No one
+else can.
+
+This is upstream's fix from v1.0.2, adapted to 0.16.27 as above.
+---
+ crates/common/src/auth/mod.rs | 39 +++++++++++++++++++++++++++++++++++
+ crates/http/src/request.rs    | 10 +++++++++
+ 2 files changed, 49 insertions(+)
+
+diff --git a/crates/common/src/auth/mod.rs b/crates/common/src/auth/mod.rs
+index b19c76b..f32a520 100644
+--- a/crates/common/src/auth/mod.rs
++++ b/crates/common/src/auth/mod.rs
+@@ -343,3 +343,42 @@ impl DomainCache {
+     }
+     // SPDX-SnippetEnd
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{AccessScope, AccessTo, AccessToken, AccessTokenInner, Permissions};
++    use std::sync::Arc;
++    use types::collection::Collection;
++    use utils::map::bitmap::Bitmap;
++
++    const OWN: u32 = 1;
++    const GROUP: u32 = 2;
++    const SHARER: u32 = 3;
++    const UNRELATED: u32 = 4;
++
++    fn token(permissions: Permissions) -> AccessToken {
++        let mut collections = Bitmap::new();
++        collections.insert(Collection::Calendar);
++        AccessToken::new_maybe_invalid(Arc::new(AccessTokenInner {
++            account_id: OWN,
++            member_of: [GROUP].into_iter().collect(),
++            access_to: Box::new([AccessTo {
++                account_id: SHARER,
++                collections,
++            }]),
++            scopes: Box::new([AccessScope::new(permissions, u32::MAX)]),
++            ..Default::default()
++        }))
++    }
++
++    #[test]
++    fn upload_reaches_own_member_and_sharing_accounts_only() {
++        // The check /jmap/upload/{accountId}/ makes: the caller's own account, a group it is
++        // a member of, and an account that shared something with it, but no other account.
++        let token = token(Permissions::new());
++        assert!(token.has_account_access(OWN));
++        assert!(token.has_account_access(GROUP));
++        assert!(token.has_account_access(SHARER));
++        assert!(!token.has_account_access(UNRELATED));
++    }
++}
+diff --git a/crates/http/src/request.rs b/crates/http/src/request.rs
+index 1e6f306..b33ad0c 100644
+--- a/crates/http/src/request.rs
++++ b/crates/http/src/request.rs
+@@ -182,6 +182,16 @@ impl ParseHttp for Server {
+                             self.authenticate_headers(&req, &session).await?;
+ 
+                         if let Some(account_id) = path.next().and_then(|p| Id::from_str(p).ok()) {
++                            // An upload is for the caller's own account, an account they are
++                            // a member of, or an account that shares something with them (a
++                            // sharee attaching to an event in a shared calendar uploads to the
++                            // owner's account). Any other account is refused.
++                            if !access_token.has_account_access(account_id.document_id()) {
++                                return Err(trc::JmapEvent::Forbidden.into_err().details(format!(
++                                    "You do not have access to account {account_id}"
++                                )));
++                            }
++
+                             return match fetch_body(
+                                 &mut req,
+                                 if !access_token.has_permission(Permission::UnlimitedUploads) {
+-- 
+2.52.0
+
