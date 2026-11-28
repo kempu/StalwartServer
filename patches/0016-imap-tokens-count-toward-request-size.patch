@@ -1,0 +1,148 @@
+From 3f2277082c2b56edb3a2918875ec1aff9acf4053 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:02:31 +0200
+Subject: [PATCH 16/23] imap: every token of a request counts toward the
+ request size limit
+
+The IMAP and ManageSieve request parser enforces the request size
+limit (the configured maximum, the same before and after login) by
+adding up what it buffers. An empty quoted string added a token and
+counted nothing, and a parenthesis or other one-byte token counted one
+byte, though each token takes several times that in memory. A client
+could therefore send, before logging in, one request made of an
+unbounded run of "", or a run of '(' many times larger in memory than
+the limit, and the server kept every token until it ran out of memory.
+
+Every token now counts its bytes plus its in-memory size, and an empty
+quoted string counts like any other token, so such a request is
+refused as too large once it reaches the limit, like any other.
+
+This is upstream's fix from v1.1.1, adapted to 0.16.27. Its notes list
+it under IMAP fixes, not security.
+---
+ crates/imap-proto/src/receiver.rs | 76 +++++++++++++++++++++++--------
+ 1 file changed, 56 insertions(+), 20 deletions(-)
+
+diff --git a/crates/imap-proto/src/receiver.rs b/crates/imap-proto/src/receiver.rs
+index 945003a..728a253 100644
+--- a/crates/imap-proto/src/receiver.rs
++++ b/crates/imap-proto/src/receiver.rs
+@@ -73,6 +73,9 @@ pub struct Receiver<T: CommandParser> {
+ }
+ 
+ const ARG_MAX_LEN: usize = 8000;
++// What a token costs in memory beyond its bytes: every token counts toward the request size
++// limit at this size, so a request of many empty or one-byte tokens is bounded like any other.
++const TOKEN_COST: usize = size_of::<Token>();
+ 
+ struct ArgumentBuffer {
+     buf: Vec<u8>,
+@@ -115,24 +118,8 @@ impl<T: CommandParser> Receiver<T> {
+         err
+     }
+ 
+-    fn push_argument(&mut self, in_quote: bool) -> Result<(), Error> {
+-        if !self.buf.is_empty() {
+-            self.current_request_size += self.buf.len();
+-            if self.current_request_size > self.max_request_size {
+-                return Err(self.error_reset(format_compact!(
+-                    "Request exceeds maximum limit of {} bytes.",
+-                    self.max_request_size
+-                )));
+-            }
+-            self.request.tokens.push(Token::Argument(self.buf.take()));
+-        } else if in_quote {
+-            self.request.tokens.push(Token::Nil);
+-        }
+-        Ok(())
+-    }
+-
+-    fn push_token(&mut self, token: Token) -> Result<(), Error> {
+-        self.current_request_size += 1;
++    fn push_request_token(&mut self, token: Token, len: usize) -> Result<(), Error> {
++        self.current_request_size += len + TOKEN_COST;
+         if self.current_request_size > self.max_request_size {
+             return Err(self.error_reset(format_compact!(
+                 "Request exceeds maximum limit of {} bytes.",
+@@ -143,6 +130,21 @@ impl<T: CommandParser> Receiver<T> {
+         Ok(())
+     }
+ 
++    fn push_argument(&mut self, in_quote: bool) -> Result<(), Error> {
++        if !self.buf.is_empty() {
++            let len = self.buf.len();
++            let token = Token::Argument(self.buf.take());
++            self.push_request_token(token, len)?;
++        } else if in_quote {
++            self.push_request_token(Token::Nil, 0)?;
++        }
++        Ok(())
++    }
++
++    fn push_token(&mut self, token: Token) -> Result<(), Error> {
++        self.push_request_token(token, 0)
++    }
++
+     pub fn parse(&mut self, bytes: &mut std::slice::Iter<'_, u8>) -> Result<Request<T>, Error> {
+         #[allow(clippy::while_let_on_iterator)]
+         while let Some(&ch) = bytes.next() {
+@@ -645,7 +647,7 @@ mod tests {
+ 
+     use crate::Command;
+ 
+-    use super::{Error, Receiver, Request, Token};
++    use super::{Error, Receiver, Request, TOKEN_COST, Token};
+ 
+     #[test]
+     fn receiver_parse_ok() {
+@@ -1143,7 +1145,8 @@ mod tests {
+                 "a1 APPEND inbox (\\Draft) {40+}\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\nb2 NOOP\r\n",
+             ],
+         ] {
+-            let mut receiver = Receiver::<Command>::with_max_request_size(30);
++            // Room for the four tokens before the literal, but not for the literal.
++            let mut receiver = Receiver::<Command>::with_max_request_size(30 + 4 * TOKEN_COST);
+             let mut requests = Vec::new();
+             let mut errors = 0;
+             for frame in &frames {
+@@ -1170,4 +1173,37 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn receiver_counts_every_token_toward_the_request_size() {
++        // A request made only of empty quoted strings or of single-byte tokens is bounded by
++        // the request size limit like any other: before, an empty quoted string did not count
++        // at all and a parenthesis counted one byte, so a client could make the server hold
++        // an unbounded number of tokens for a single request, before logging in.
++        for flood in ["\"\" ", "(", ")"] {
++            let mut receiver = Receiver::<Command>::with_max_request_size(1024);
++            let request = format!("a1 LOGIN {}", flood.repeat(1024 / TOKEN_COST + 1));
++            let mut bytes = request.as_bytes().iter();
++            match receiver.parse(&mut bytes) {
++                Err(Error::Error { .. }) => {}
++                other => panic!("{flood:?}: expected the size limit to apply, got {other:?}"),
++            }
++            assert!(
++                receiver.request.tokens.is_empty(),
++                "{flood:?}: tokens kept after the request was refused"
++            );
++        }
++
++        // A request within the limit still parses.
++        let mut receiver = Receiver::<Command>::with_max_request_size(1024);
++        let mut bytes = "a1 LOGIN \"\" \"\"\r\n".as_bytes().iter();
++        assert_eq!(
++            receiver.parse(&mut bytes).unwrap(),
++            Request {
++                tag: "a1".into(),
++                command: Command::Login,
++                tokens: vec![Token::Nil, Token::Nil],
++            }
++        );
++    }
+ }
+-- 
+2.52.0
+
