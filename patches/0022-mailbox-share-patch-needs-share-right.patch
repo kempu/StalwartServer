@@ -1,0 +1,139 @@
+From 1cae169c9831079322ecd11945d408329addb60e Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:18:39 +0200
+Subject: [PATCH 22/23] jmap: changing a shared mailbox's permissions through a
+ patch needs the share right
+
+Mailbox/set lets a person a mailbox is shared with change who it is
+shared with only if they hold the share right (mayShare). The check
+looked for the shareWith property itself, but an update may also patch
+it by pointer ("shareWith/<accountId>": rights, or null), which the
+mailbox code applies just the same. A sharee with the right to modify
+the mailbox but not to share it could therefore grant any account any
+rights on it, themselves included (such as the share or delete rights
+they were not given), or remove the owner's other shares.
+
+An update that sets shareWith or patches anything under it now needs
+the share right either way. The check applies only to a sharee, as
+before: the owner, a member of an owning group, and a holder of the
+impersonate permission acting on another account through accountId are
+not asked for it. Calendars, address books and files already check the
+parsed change and are not affected.
+
+This is upstream's fix from v1.2.1, adapted to 0.16.27.
+---
+ crates/common/src/auth/mod.rs  | 20 ++++++++++++
+ crates/jmap/src/mailbox/set.rs | 57 ++++++++++++++++++++++++++++++++--
+ 2 files changed, 74 insertions(+), 3 deletions(-)
+
+diff --git a/crates/common/src/auth/mod.rs b/crates/common/src/auth/mod.rs
+index f32a520..bf3fe45 100644
+--- a/crates/common/src/auth/mod.rs
++++ b/crates/common/src/auth/mod.rs
+@@ -347,6 +347,7 @@ impl DomainCache {
+ #[cfg(test)]
+ mod tests {
+     use super::{AccessScope, AccessTo, AccessToken, AccessTokenInner, Permissions};
++    use registry::schema::enums::Permission;
+     use std::sync::Arc;
+     use types::collection::Collection;
+     use utils::map::bitmap::Bitmap;
+@@ -381,4 +382,23 @@ mod tests {
+         assert!(token.has_account_access(SHARER));
+         assert!(!token.has_account_access(UNRELATED));
+     }
++
++    #[test]
++    fn only_a_sharee_is_treated_as_one() {
++        // Mailbox/set asks for the share right before a change to shareWith only when the
++        // account is shared with the caller (AccessToken::is_shared). The owner, a member of an
++        // owning group and a holder of the impersonate permission acting on another account
++        // through accountId are not sharees.
++        let user = token(Permissions::new());
++        assert!(!user.is_shared(OWN));
++        assert!(!user.is_shared(GROUP));
++        assert!(user.is_shared(SHARER));
++
++        let mut impersonate = Permissions::new();
++        impersonate.set(Permission::Impersonate as usize);
++        let service = token(impersonate);
++        for account_id in [OWN, GROUP, SHARER, UNRELATED] {
++            assert!(!service.is_shared(account_id), "{account_id}");
++        }
++    }
+ }
+diff --git a/crates/jmap/src/mailbox/set.rs b/crates/jmap/src/mailbox/set.rs
+index 793fdc8..270d9de 100644
+--- a/crates/jmap/src/mailbox/set.rs
++++ b/crates/jmap/src/mailbox/set.rs
+@@ -224,9 +224,7 @@ impl MailboxSet for Server {
+                                 .with_description("You are not allowed to modify this mailbox."),
+                         );
+                         continue 'update;
+-                    } else if object.contains_key(&Key::Property(MailboxProperty::ShareWith))
+-                        && !acl.contains(Acl::Share)
+-                    {
++                    } else if !acl.contains(Acl::Share) && changes_share_with(&object) {
+                         ctx.response.not_updated.append(
+                             id,
+                             SetError::forbidden().with_description(
+@@ -631,3 +629,56 @@ impl MailboxSet for Server {
+             .with_current_opt(current)))
+     }
+ }
++
++// Whether an update sets shareWith or patches anything under it ("shareWith/<accountId>").
++// For a mailbox someone shared with the caller, either needs the share right; the owner, a
++// member of an owning group and a holder of the impersonate permission are not sharees, and
++// are never asked for it.
++fn changes_share_with(object: &Map<'_, MailboxProperty, MailboxValue>) -> bool {
++    object.keys().any(|key| match key {
++        Key::Property(MailboxProperty::ShareWith) => true,
++        Key::Property(MailboxProperty::Pointer(pointer)) => matches!(
++            pointer.first(),
++            Some(JsonPointerItem::Key(Key::Property(
++                MailboxProperty::ShareWith
++            )))
++        ),
++        _ => false,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::changes_share_with;
++    use jmap_proto::object::mailbox::{MailboxProperty, MailboxValue};
++    use jmap_tools::{JsonPointer, Key, Map, Value};
++
++    fn update(keys: Vec<MailboxProperty>) -> Map<'static, MailboxProperty, MailboxValue> {
++        Map::from(
++            keys.into_iter()
++                .map(|key| (Key::Property(key), Value::Null))
++                .collect::<Vec<_>>(),
++        )
++    }
++
++    #[test]
++    fn share_with_changes_are_recognised_in_every_form() {
++        for keys in [
++            vec![MailboxProperty::ShareWith],
++            vec![MailboxProperty::Pointer(JsonPointer::parse("shareWith/b"))],
++            vec![
++                MailboxProperty::Name,
++                MailboxProperty::Pointer(JsonPointer::parse("shareWith/b/mayRead")),
++            ],
++        ] {
++            assert!(changes_share_with(&update(keys.clone())), "{keys:?}");
++        }
++        for keys in [
++            vec![MailboxProperty::Name],
++            vec![MailboxProperty::IsSubscribed],
++            vec![MailboxProperty::Pointer(JsonPointer::parse("name"))],
++        ] {
++            assert!(!changes_share_with(&update(keys.clone())), "{keys:?}");
++        }
++    }
++}
+-- 
+2.52.0
+
