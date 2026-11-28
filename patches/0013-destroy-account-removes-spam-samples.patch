@@ -1,0 +1,91 @@
+From 93b18eafa5b1d86358a56a4d4e0e3ab4712b9e25 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:21:15 +0200
+Subject: [PATCH 13/23] accounts: destroying an account removes its spam
+ training samples
+
+When the spam classifier is enabled, delivery keeps a training sample
+for messages that are classified or reported: a registry entry with
+the sender and subject, linked to a copy of the message. Destroying an
+account removed its archived items and every blob it owned, but not its
+training samples, so the sender, subject and full copy of messages
+delivered to a destroyed account stayed in the data and blob stores
+until each sample expired (holdSamplesFor), and were still used to
+train the classifier.
+
+Destroying an account now removes its training samples with the rest of
+its data, and unlinks the message copies they held so the blob store
+purges them.
+
+This is upstream's fix from v1.0.2, adapted to 0.16.27. Its notes list
+it under account fixes, not security.
+---
+ .../src/task_manager/destroy_account.rs       | 45 ++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/crates/services/src/task_manager/destroy_account.rs b/crates/services/src/task_manager/destroy_account.rs
+index 565ea22..1db04d5 100644
+--- a/crates/services/src/task_manager/destroy_account.rs
++++ b/crates/services/src/task_manager/destroy_account.rs
+@@ -11,7 +11,7 @@ use groupware::file::FileNode;
+ use registry::{
+     schema::{
+         prelude::{ObjectType, Property},
+-        structs::{ArchivedItem, TaskDestroyAccount},
++        structs::{ArchivedItem, SpamTrainingSample, TaskDestroyAccount},
+     },
+     types::EnumImpl,
+ };
+@@ -134,6 +134,49 @@ async fn destroy_account(server: &Server, task: &TaskDestroyAccount) -> trc::Res
+         server.store().write(batch.build_all()).await?;
+     }
+ 
++    // Remove spam training samples, which hold a copy of the message they were taken from
++    let mut batch = BatchBuilder::new();
++    let ids = server
++        .registry()
++        .query::<Vec<Id>>(
++            RegistryQuery::new(ObjectType::SpamTrainingSample).with_account(account_id),
++        )
++        .await?;
++    for id in ids {
++        let object_id = ObjectType::SpamTrainingSample.to_id();
++        let item_id = id.id();
++
++        if let Some(sample) = server
++            .store()
++            .get_value::<SpamTrainingSample>(ValueKey::from(ValueClass::Registry(
++                RegistryClass::Item { object_id, item_id },
++            )))
++            .await?
++        {
++            let until = sample.expires_at.timestamp() as u64;
++
++            batch
++                .with_account_id(account_id)
++                .clear(BlobOp::Link {
++                    hash: sample.blob_id.hash,
++                    to: BlobLink::Temporary { until },
++                })
++                .clear(ValueClass::Registry(RegistryClass::Index {
++                    index_id: Property::AccountId.to_id(),
++                    object_id,
++                    item_id,
++                    key: (account_id as u64).serialize(),
++                }))
++                .clear(ValueClass::Registry(RegistryClass::Item {
++                    object_id,
++                    item_id,
++                }));
++        }
++    }
++    if !batch.is_empty() {
++        server.store().write(batch.build_all()).await?;
++    }
++
+     // Remove search index
+     for index in [
+         SearchIndex::Email,
+-- 
+2.52.0
+
