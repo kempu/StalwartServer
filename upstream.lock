@@ -8,7 +8,7 @@
 STALWART_REPO="https://github.com/stalwartlabs/stalwart.git"
 STALWART_TAG="v0.16.27"
 STALWART_COMMIT="aa47d8ef7bfba7200d3293198ac2592747b20e73"
-RELEASE="v0.16.27-kempu.1"
+RELEASE="v0.16.27-kempu.2"
 
 # What the search index holds. Bump it whenever a patch (or an upstream update) changes what is
 # written to the index, and never otherwise: it is baked into the image as the label
@@ -25,6 +25,11 @@ RELEASE="v0.16.27-kempu.1"
 # mail-parser 0.11.9 adds a base64 function and rewrites the header base64 decoder without
 # changing what a well-formed message decodes to, and jieba-rs 0.10.4 changes how the internal
 # search engine cuts Chinese text; this build searches with PostgreSQL, which does not use it.
+# Still "1" with 0008 to 0023, the fixes backported from 1.x: none of them touches what is
+# indexed or how. They change HTTP responses and headers, credential and role checks, cache
+# invalidation, rate-limit keys and bans, session lifetime, IMAP parsing and output, push error
+# handling and what account destruction removes (0013 deletes spam training samples, which are
+# registry entries and blobs, not index rows).
 SEARCH_INDEX_FORMAT="1"
 
 # Upstream's own image of that release, which the harness measures as the stock baseline.

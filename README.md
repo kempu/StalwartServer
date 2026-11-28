@@ -16,7 +16,10 @@ image before it was written, with the harness below. The third is about where sp
 and the fourth about which mail is said to have an attachment. The fifth and sixth are about
 authentication: an OIDC directory that outlives its identity provider being down, and errors that
 never log a credential. The seventh is about who may subscribe to a collection someone shared.
-Each patch's commit message says what it changes.
+`0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
+1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
+instead: each is upstream's fix adapted to 0.16.27, and its commit message names the release it
+comes from. Each patch's commit message says what it changes.
 
 | Patch | Upstream behaviour | Patched |
 | --- | --- | --- |
@@ -27,9 +30,25 @@ Each patch's commit message says what it changes.
 | [`0005`](patches/0005-oidc-directory-retries-discovery.patch) | An OIDC directory fetches its identity provider's discovery document and keys when it is built, retrying for 30 seconds while the provider cannot be reached, which holds up the server's start and each registry reload that rebuilds the directories. Then it gives up for good: the directory stands in as unavailable, every Bearer token for it is rejected until a restart, and a reload that hit the failure is not applied. | The directory is always built, after one attempt and without waiting. While its provider cannot be reached it rejects every token as an authentication error (not a failed login, so no ban counts it), and retries discovery when a token arrives, at most once per 10 to 30 seconds and by one caller at a time, without making anyone wait for an attempt in flight. Once discovery succeeds it verifies tokens exactly as upstream. `/api/discover` answers 503 for such a domain rather than the server's own metadata. |
 | [`0006`](patches/0006-auth-errors-omit-credentials.patch) | An authentication error logged the credential it rejected: a whole Bearer or refresh token that did not decode, the value of an `Authorization` header with an unknown scheme or an undecodable Basic header, a stored password (plaintext for an LDAP or SQL directory that stores them so) or hash that could not be verified, and a TOTP URI with its secret. | Each error says what failed without the value. The trace-level raw protocol events, which record the wire by design, are unchanged. |
 | [`0007`](patches/0007-sharee-chooses-calendar-and-address-book-subscription.patch) | A person a calendar or address book was shared with could not subscribe or unsubscribe it (`forbidden`) unless they could also modify the collection itself, so a view-only share could never be removed; a shared mailbox allowed it. And a shared calendar read as subscribed before the person chose, because it showed the owner's own setting, so every calendar a person was given, including one added later, joined their app by itself. | A change to `isSubscribed` alone needs read access, as for a mailbox, and writes only the requester's own entry; every other change still needs the right to modify the collection. A sharee's calendar subscription is their own, off until they subscribe, as a shared mailbox's and address book's already were. |
+| [`0008`](patches/0008-autoconfig-never-reflects-the-address.patch) | The unauthenticated client-configuration endpoints (autoconfig, autodiscover) wrote the address the request named into their XML response unescaped, on the server's own origin: a link carrying markup was a reflected cross-site script against the web admin. | The address is parsed as one; autoconfig writes only its domain, autodiscover refuses an invalid one and escapes what it writes, and every such response is sent with `nosniff` and a sandboxing `Content-Security-Policy`. (v1.0.0) |
+| [`0009`](patches/0009-data-store-file-owner-only.patch) | The data store settings file, which holds the database password, was written with the process umask, usually readable by every local user. | It is written with mode `0600`, an existing file included. (v1.0.1) |
+| [`0010`](patches/0010-oauth-sign-in-refuses-app-passwords.patch) | The OAuth sign-in page and device-code approval accepted an app password or API key, and issued a session with the account's full permissions and no second factor. | Only the account's password signs in there. (v1.0.2) |
+| [`0011`](patches/0011-upload-requires-account-access.patch) | `POST /jmap/upload/{accountId}/` stored the upload for any account id, so any user could fill any other account's upload quota. | The caller must be the account, a member of it, hold the impersonate permission, or have been shared something by it. **Deviates from upstream**, which requires membership and so refuses a sharee too: clients upload an attachment to an event in a shared calendar, or a draft in a shared mailbox, into the owner's account. A sharee can still use the sharer's upload quota. (v1.0.2) |
+| [`0012`](patches/0012-imap-rename-refuses-own-subtree.patch) | IMAP `RENAME A A/B/C` made a mailbox a child of its own descendant, a loop that corrupts the folder tree, also for a sharee with the right to rename. | Refused with `NO [CANNOT]`. (v1.0.2) |
+| [`0013`](patches/0013-destroy-account-removes-spam-samples.patch) | Destroying an account left its spam training samples, each with a copy of a message, until they expired. | They are removed with the account. (v1.0.2) |
+| [`0014`](patches/0014-default-role-edit-invalidates-tokens.patch) | Editing a default role, or a role nested in one, left the cached access tokens of every account using the default roles as they were, a removed permission included. | Every cached token is dropped when a default role changes. (v1.0.3) |
+| [`0015`](patches/0015-dav-file-download-sandboxed.patch) | A file downloaded from `/dav/file/` was served with its uploaded media type alone, so an HTML or SVG file someone shared ran its scripts on the server's origin. | Files are served with `nosniff` and a sandboxing `Content-Security-Policy`. (v1.1.1) |
+| [`0016`](patches/0016-imap-tokens-count-toward-request-size.patch) | The IMAP and ManageSieve parser did not count empty quoted strings and counted one byte per punctuation token, so a request of `""` or `(` floods, before login, could exhaust memory. | Every token counts its bytes and its size in memory toward the request limit. (v1.1.1) |
+| [`0017`](patches/0017-ipv6-bans-by-prefix.patch) | Rate limits and auto-bans counted an IPv6 address by all 128 bits, so a host stepped past them by changing its address; a network blocked at runtime, and a repeated ban of an address whose ban had expired, took effect only after a reload; a login's failure counter banned whichever source tripped it for the full period. | IPv6 is counted and banned by its /64; runtime blocks and repeated bans apply at once; a login-counter trip bans only that address, for what remains of the counter's period. (v1.2.0) |
+| [`0018`](patches/0018-role-grant-checks-parent-roles.patch) | Creating or changing a role checked only the permissions it lists itself, so a role manager could grant any permission by making the role inherit from a role that holds it. | The caller must hold everything the role grants through its whole inheritance chain. (v1.2.0) |
+| [`0019`](patches/0019-sessions-end-on-credential-change.patch) | An open IMAP, POP3, ManageSieve, JMAP WebSocket or EventSource session kept the access it signed in with after the password changed, its app password was removed or a permission was taken away. | Such a session ends; a WebSocket runs every request with the account's current permissions. Nothing else ends one: not the account's token leaving the cache, not the expiry of the Bearer JWT or OAuth token it presented, not a store failure. (v1.2.0) |
+| [`0020`](patches/0020-push-error-body-limited.patch) | A push endpoint's error response was read whole before being cut to the 1 KiB that is logged, and the endpoint is the subscriber's choice. | At most 1 KiB is read. (v1.2.0) |
+| [`0021`](patches/0021-credential-set-own-type-only.patch) | `x:AppPassword/set` and `x:ApiKey/set` updated or destroyed any credential by id, so an app password or API key could change the account password or remove its TOTP. | Each reaches only credentials of its own type. (v1.2.1) |
+| [`0022`](patches/0022-mailbox-share-patch-needs-share-right.patch) | `Mailbox/set` required the share right for `shareWith` but not for a pointer patch into it, so a sharee without `mayShare` could change a mailbox's permissions. | Both need the share right. Only a sharee is asked: the owner, a member, and an impersonating administrator or service are not. (v1.2.1) |
+| [`0023`](patches/0023-imap-crlf-strings-as-literals.patch) | A mailbox name or other IMAP string holding CR or LF was sent as a quoted string, so a shared mailbox's name could inject response lines into another user's session. | Such a string is sent as a literal. (v1.2.1) |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
-reindex once (`0003` to `0007` do not touch the index). The image says which index it writes: the label
+reindex once (`0003` to `0023` do not touch the index). The image says which index it writes: the label
 `io.github.kempu.stalwart-server.search-index-format` (from `SEARCH_INDEX_FORMAT` in
 `upstream.lock`) changes exactly when the index does, so a deployment can compare it with what
 its database was last reindexed to and reindex only then. The harness's `rollout` mode rehearses
@@ -48,6 +67,15 @@ identity provider on 127.0.0.1 that is down, failing, misconfigured or serving a
 test, checks that building one never waits for a provider that is down, and checks that a stored
 secret never reaches an error; `cargo test -p common --lib
 auth::oauth::token` checks the same for a token that does not decode.
+
+Of the backported fixes, `0008`, `0011`, `0017`, `0019` and `0022` carry tests in
+`cargo test -p common` (what the autoconfig endpoints write for a hostile address; which accounts
+an upload may go to; the IPv6 rate key and the blocked list; when a session's token renews and
+that an unchanged rebuild never ends one; who counts as a sharee), `0009` in `-p store` (the
+settings file's mode), `0016` and `0023` in `-p imap_proto` (a token flood is refused; CR or LF
+goes out as a literal), `0020` in `-p utils` (an endless error body is read only to the limit),
+and `0021` and `0022` in `-p jmap` (which credentials each method reaches; which changes touch
+`shareWith`). The others change request handling that only a running server exercises.
 
 ## Building
 
