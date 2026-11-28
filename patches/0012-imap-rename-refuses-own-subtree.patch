@@ -1,0 +1,77 @@
+From 91f71c6b7a010702e02eb2e7df84bfba87489fa2 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:57:24 +0200
+Subject: [PATCH 12/23] imap: refuse to rename a mailbox into its own subtree
+
+RENAME did not check that the new parent is not the mailbox itself or
+one of its descendants, so RENAME A A/B/C was carried out: it stored A
+as a child of a mailbox inside A, a loop in the parent chain. The
+hierarchy is built by a topological sort, which never reaches the
+mailboxes on a loop, so their paths are no longer built from their
+parents and the account's folder tree is corrupted. A person with the
+right to rename a mailbox someone shared with them could do this to
+the owner's mailboxes.
+
+RENAME now walks up from the new parent and refuses with NO [CANNOT]
+when it meets the mailbox being renamed, before anything is written.
+
+This is upstream's fix from v1.0.2, adapted to 0.16.27.
+---
+ crates/imap/src/op/rename.rs | 28 ++++++++++++++++++++++++++--
+ 1 file changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/crates/imap/src/op/rename.rs b/crates/imap/src/op/rename.rs
+index 704f100..9816dbd 100644
+--- a/crates/imap/src/op/rename.rs
++++ b/crates/imap/src/op/rename.rs
+@@ -9,14 +9,14 @@ use crate::{
+     spawn_op,
+ };
+ use common::{network::SessionStream, sharing::EffectiveAcl, storage::index::ObjectIndexBuilder};
+-use email::cache::MessageCacheFetch;
++use email::cache::{MessageCacheFetch, mailbox::MailboxCacheAccess};
+ use imap_proto::{
+     Command, ResponseCode, StatusResponse,
+     protocol::{ObjectId, rename::Arguments},
+     receiver::Request,
+ };
+ use registry::schema::enums::{Permission, StorageQuota};
+-use std::time::Instant;
++use std::{iter::successors, time::Instant};
+ use store::{
+     ValueKey,
+     write::{AlignedBytes, Archive, BatchBuilder},
+@@ -132,6 +132,30 @@ impl<T: SessionStream> SessionData<T> {
+                 .id(arguments.tag));
+         }
+ 
++        // A mailbox cannot become its own descendant: that would detach it and its subtree
++        // from the hierarchy, where no client could reach them again.
++        if let Some(parent_mailbox_id) = params.parent_mailbox_id {
++            let cache = self
++                .server
++                .get_cached_messages(params.account_id)
++                .await
++                .imap_ctx(&arguments.tag, trc::location!())?;
++            if successors(Some(parent_mailbox_id), |id| {
++                cache
++                    .mailbox_by_id(id)
++                    .and_then(|mailbox| mailbox.parent_id())
++            })
++            .take(cache.mailboxes.items.len() + 1)
++            .any(|ancestor_id| ancestor_id == mailbox_id)
++            {
++                return Err(trc::ImapEvent::Error
++                    .into_err()
++                    .details("Mailbox cannot be moved under itself.")
++                    .code(ResponseCode::Cannot)
++                    .id(arguments.tag));
++            }
++        }
++
+         // Get new mailbox name from path
+         let new_mailbox_name = params.path.pop().unwrap();
+ 
+-- 
+2.52.0
+
