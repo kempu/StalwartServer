@@ -1,0 +1,140 @@
+From f32521895015222e6d88be48095a0f1e07cd204e Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:15:51 +0200
+Subject: [PATCH 20/23] push: read at most 1 KiB of a push endpoint's error
+ response
+
+When a push subscription's endpoint answered a delivery with an error
+status, the server read the whole response body into memory and only
+then cut it to the 1 KiB it logs. The endpoint is a URL the subscriber
+chooses, so any account that may create a push subscription could
+point one at a server of its own that answers every delivery with an
+error and an endless or enormous body, and make this server read it
+until it ran out of memory or the push timeout ended each attempt.
+
+The body of an error response is now read only up to 1 KiB, and the
+connection is dropped there. What is logged is unchanged.
+
+This is upstream's fix from v1.2.0, adapted to 0.16.27.
+---
+ crates/services/src/state_manager/http.rs | 11 ++--
+ crates/utils/src/lib.rs                   | 62 +++++++++++++++++++++++
+ 2 files changed, 70 insertions(+), 3 deletions(-)
+
+diff --git a/crates/services/src/state_manager/http.rs b/crates/services/src/state_manager/http.rs
+index 39987ba..3feca70 100644
+--- a/crates/services/src/state_manager/http.rs
++++ b/crates/services/src/state_manager/http.rs
+@@ -30,7 +30,7 @@ use store::write::now;
+ use tokio::sync::mpsc;
+ use trc::PushSubscriptionEvent;
+ use types::id::Id;
+-use utils::map::vec_map::VecMap;
++use utils::{HttpLimitResponse, map::vec_map::VecMap};
+ 
+ const MAX_ERROR_RESPONSE_LEN: usize = 1024;
+ const MAX_REDIRECTS: usize = 4;
+@@ -326,8 +326,13 @@ pub(crate) async fn http_request(
+ 
+                 true
+             } else {
+-                let mut reason = response.text().await.unwrap_or_default();
+-                reason.truncate(reason.ceil_char_boundary(MAX_ERROR_RESPONSE_LEN));
++                // The endpoint is the subscriber's to choose, and so is its answer: read no
++                // more of it than is logged.
++                let reason = response
++                    .bytes_prefix(MAX_ERROR_RESPONSE_LEN)
++                    .await
++                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
++                    .unwrap_or_default();
+ 
+                 trc::event!(
+                     PushSubscription(PushSubscriptionEvent::Error),
+diff --git a/crates/utils/src/lib.rs b/crates/utils/src/lib.rs
+index 4629c3c..7e9fe42 100644
+--- a/crates/utils/src/lib.rs
++++ b/crates/utils/src/lib.rs
+@@ -34,6 +34,12 @@ pub trait HttpLimitResponse: Sync + Send {
+         self,
+         limit: usize,
+     ) -> impl std::future::Future<Output = reqwest::Result<Option<Vec<u8>>>> + Send;
++
++    /// Reads at most `limit` bytes of the body, and stops reading there.
++    fn bytes_prefix(
++        self,
++        limit: usize,
++    ) -> impl std::future::Future<Output = reqwest::Result<Vec<u8>>> + Send;
+ }
+ 
+ impl HttpLimitResponse for Response {
+@@ -58,6 +64,23 @@ impl HttpLimitResponse for Response {
+ 
+         Ok(Some(bytes))
+     }
++
++    async fn bytes_prefix(self, limit: usize) -> reqwest::Result<Vec<u8>> {
++        let mut bytes = Vec::with_capacity(std::cmp::min(limit, 1024));
++        let mut stream = self.bytes_stream();
++
++        while let Some(chunk) = stream.next().await {
++            let chunk = chunk?;
++            let remaining = limit - bytes.len();
++            if let Some(head) = chunk.get(..remaining) {
++                bytes.extend_from_slice(head);
++                break;
++            }
++            bytes.extend_from_slice(&chunk);
++        }
++
++        Ok(bytes)
++    }
+ }
+ 
+ pub trait UnwrapFailure<T> {
+@@ -533,4 +556,43 @@ mod tests {
+             Some(std::borrow::Cow::Owned(_))
+         ));
+     }
++
++    #[tokio::test]
++    async fn bytes_prefix_stops_reading_at_the_limit() {
++        use super::HttpLimitResponse;
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++        // An endpoint that answers with an error and a body that never ends.
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        tokio::spawn(async move {
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let mut request = [0u8; 1024];
++            let _ = socket.read(&mut request).await;
++            socket
++                .write_all(
++                    b"HTTP/1.1 500 Internal Server Error\r\n\
++                      Content-Type: text/plain\r\n\
++                      Transfer-Encoding: chunked\r\n\r\n",
++                )
++                .await
++                .unwrap();
++            let chunk = format!("{:x}\r\n{}\r\n", 4096, "x".repeat(4096));
++            while socket.write_all(chunk.as_bytes()).await.is_ok() {}
++        });
++
++        let response = reqwest::Client::new()
++            .get(format!("http://{addr}/"))
++            .send()
++            .await
++            .unwrap();
++        let prefix = tokio::time::timeout(
++            std::time::Duration::from_secs(10),
++            response.bytes_prefix(1024),
++        )
++        .await
++        .expect("reading stopped at the limit")
++        .unwrap();
++        assert_eq!(prefix, vec![b'x'; 1024]);
++    }
+ }
+-- 
+2.52.0
+
