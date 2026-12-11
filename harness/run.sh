@@ -10,6 +10,9 @@
 #   harness/run.sh sharing EXPECT [IMAGE]            whether a person a collection is shared with chooses
 #                                                    its subscription (sharing/sharing_probe.py); EXPECT
 #                                                    is stock or patched
+#   harness/run.sh scheduling EXPECT [IMAGE]         what scheduling mail is sent and kept in Sent
+#                                                    (scheduling/scheduling_probe.py); EXPECT is stock
+#                                                    or patched
 #
 # IMAGE defaults to UPSTREAM_IMAGE, upstream's own image of the release upstream.lock pins. Every run starts
 # from an empty database and removes it again; the passwords are generated per run and
@@ -88,8 +91,13 @@ case "${1:-}" in
     up "${3:-$UPSTREAM_IMAGE}"
     python3 sharing/sharing_probe.py "$expect"
     ;;
+  scheduling)
+    expect="${2:?give stock or patched}"
+    up "${3:-$UPSTREAM_IMAGE}"
+    python3 scheduling/scheduling_probe.py "$expect"
+    ;;
   *)
-    sed -n '2,17p' "$0" >&2
+    sed -n '2,20p' "$0" >&2
     exit 2
     ;;
 esac

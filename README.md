@@ -186,6 +186,22 @@ before choosing, including for a calendar the owner adds later; and that one per
 changes neither the owner's nor another person's, and survives the owner sharing the calendar with
 someone else. Run it with the image being deployed, and on every upstream update.
 
+### The scheduling harness
+
+```sh
+harness/run.sh scheduling stock            # upstream's image: no Sent copy, nothing to a guest
+harness/run.sh scheduling patched IMAGE    # a patched image
+```
+
+`scheduling` measures `0024` and `0025` on a running server, with an organizer and an attendee
+on one domain: that the organizer's invitation reaches the attendee, and that one copy of it is
+filed, read, in the organizer's Sent, addressed to the attendee, carrying the calendar object and
+no RSVP link; then that when the attendee accepts and adds a guest on another domain, the
+attendee's Sent holds the reply to the organizer and the invitation to the guest, sent from the
+attendee and without RSVP links. A copy is filed only for a message the queue accepted, so the
+guest's copy is the proof it was sent. Run it with the image being deployed, and on every
+upstream update.
+
 ## Hygiene
 
 Everything here is public, including every commit's author line. `scripts/check-hygiene.sh`
