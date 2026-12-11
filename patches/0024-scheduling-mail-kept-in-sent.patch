@@ -1,0 +1,398 @@
+From 5af47f3b4a3cbc6a25c4006992441867a37227f2 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:42:54 +0200
+Subject: [PATCH 24/25] services: a scheduling message the server sends is kept
+ in the sender's Sent mailbox
+
+The server builds and queues every iMIP message itself: an organizer's
+invitation, update and cancellation, and an attendee's accept, decline
+or tentative reply. It hands each one to the outgoing queue and keeps
+no copy, so nobody could see in their Sent folder what had been sent
+in their name, whichever client made the change.
+
+After a message has been queued for its recipients, one copy is filed,
+read, in the Sent mailbox of the account it was sent from (the account
+whose address is its From, else the account that made the change),
+addressed to the recipients it was accepted for. The copy is built
+without RSVP buttons: they are links that answer as one recipient, and
+a copy the sender keeps must not hold them. It is filed through the
+same ingest as an imported message, with no spam training.
+
+The message has already gone out when the copy is filed, so a failure
+to file it is logged and never fails the task: a retried task would
+send every recipient the message again. An account with no Sent
+mailbox is logged and skipped.
+---
+ crates/services/src/task_manager/imip.rs | 244 +++++++++++++++++------
+ 1 file changed, 182 insertions(+), 62 deletions(-)
+
+diff --git a/crates/services/src/task_manager/imip.rs b/crates/services/src/task_manager/imip.rs
+index 0b00f0e..6542bcb 100644
+--- a/crates/services/src/task_manager/imip.rs
++++ b/crates/services/src/task_manager/imip.rs
+@@ -8,7 +8,7 @@ use crate::task_manager::TaskResult;
+ use calcard::icalendar::{ICalendarParticipationStatus, ICalendarProperty};
+ use common::{
+     DEFAULT_LOGO_BASE64, Server,
+-    auth::AccountInfo,
++    auth::{AccountInfo, BuildAccessToken},
+     config::groupware::CalendarTemplateVariable,
+     network::{ServerInstance, stream::NullIo},
+ };
+@@ -19,18 +19,23 @@ use groupware::{
+         format::{DateStyle, TextFormatter, hyperlink},
+     },
+ };
++use email::{
++    cache::{MessageCacheFetch, mailbox::MailboxCacheAccess},
++    message::ingest::{EmailIngest, IngestEmail, IngestSource},
++};
+ use mail_builder::{
+     MessageBuilder,
+-    headers::{HeaderType, content_type::ContentType},
++    headers::{HeaderType, address::Address, content_type::ContentType},
+     mime::{BodyPart, MimePart},
+ };
+-use mail_parser::decoders::html::html_to_text;
++use mail_parser::{MessageParser, decoders::html::html_to_text};
+ use registry::{schema::structs::TaskCalendarItipMessage, types::EnumImpl};
+ use smtp::core::{Session, SessionData};
+ use smtp_proto::{MailFrom, RcptTo};
+ use std::{sync::Arc, time::Duration};
+ use store::{ahash::AHashMap, write::now};
+ use trc::AddContext;
++use types::{keyword::Keyword, special_use::SpecialUse};
+ use utils::template::{Variable, Variables};
+ 
+ pub(crate) trait SendImipTask: Sync + Send {
+@@ -118,13 +123,18 @@ async fn send_imip(
+             ));
+         };
+ 
++        // The account whose address the message is sent from: it files the copy in Sent.
++        let mut sender_account_id = account_id;
+         let organizer_info = match server
+             .account_id_from_email(itip_message.from.as_str(), true)
+             .await
+         {
+             Ok(Some(sender_id)) if sender_id != account_id => {
+                 match server.account_info(sender_id).await {
+-                    Ok(info) => Some(info),
++                    Ok(info) => {
++                        sender_account_id = sender_id;
++                        Some(info)
++                    }
+                     Err(err) => {
+                         trc::error!(
+                             err.account_id(account_id)
+@@ -149,6 +159,11 @@ async fn send_imip(
+         };
+         let sender_info = organizer_info.as_ref().unwrap_or(&account_info);
+ 
++        let sender_name = sender_info
++            .description()
++            .unwrap_or(sender_info.name())
++            .to_string();
++        let mut delivered_to = Vec::with_capacity(itip_message.to.len());
+         for recipient in itip_message.to.iter() {
+             // Build template
+             let tpl = build_itip_template(
+@@ -157,66 +172,23 @@ async fn send_imip(
+                 account_id,
+                 document_id,
+                 itip_message.from.as_str(),
+-                recipient.as_str(),
++                Some(recipient.as_str()),
+                 &summary,
+                 &logo_cid,
+             )
+             .await?;
+-            let txt_body = html_to_text(&tpl.body);
+ 
+             // Build message
+-            let message = MessageBuilder::new()
+-                .from((
+-                    sender_info.description().unwrap_or(sender_info.name()),
+-                    itip_message.from.as_str(),
+-                ))
+-                .to(recipient.as_str())
+-                .header("Auto-Submitted", HeaderType::Text("auto-generated".into()))
+-                .header(
+-                    "Reply-To",
+-                    HeaderType::Text(itip_message.from.as_str().into()),
+-                )
+-                .message_id(server.core.network.message_id())
+-                .subject(&tpl.subject)
+-                .body(MimePart::new(
+-                    ContentType::new("multipart/mixed"),
+-                    BodyPart::Multipart(vec![
+-                        MimePart::new(
+-                            ContentType::new("multipart/related"),
+-                            BodyPart::Multipart(vec![
+-                                MimePart::new(
+-                                    ContentType::new("multipart/alternative"),
+-                                    BodyPart::Multipart(vec![
+-                                        MimePart::new(
+-                                            ContentType::new("text/plain"),
+-                                            BodyPart::Text(txt_body.into()),
+-                                        ),
+-                                        MimePart::new(
+-                                            ContentType::new("text/html"),
+-                                            BodyPart::Text(tpl.body.as_str().into()),
+-                                        ),
+-                                        MimePart::new(
+-                                            ContentType::new("text/calendar")
+-                                                .attribute("method", summary.method())
+-                                                .attribute("charset", "utf-8"),
+-                                            BodyPart::Text(
+-                                                itip_message.i_calendar_data.as_str().into(),
+-                                            ),
+-                                        ),
+-                                    ]),
+-                                ),
+-                                logo.clone(),
+-                            ]),
+-                        ),
+-                        MimePart::new(
+-                            ContentType::new("application/ics").attribute("name", "event.ics"),
+-                            BodyPart::Text(itip_message.i_calendar_data.as_str().into()),
+-                        )
+-                        .attachment("event.ics"),
+-                    ]),
+-                ))
+-                .write_to_vec()
+-                .unwrap_or_default();
++            let message = build_imip_message(
++                server,
++                &sender_name,
++                itip_message.from.as_str(),
++                vec![recipient.as_str()],
++                &tpl,
++                summary.method(),
++                itip_message.i_calendar_data.as_str(),
++                &logo,
++            );
+ 
+             // Send message
+             let server_ = server.clone();
+@@ -224,7 +196,7 @@ async fn send_imip(
+             let sender_info = sender_info.clone();
+             let from = itip_message.from.to_string();
+             let to = recipient.to_string();
+-            tokio::spawn(async move {
++            let accepted = tokio::spawn(async move {
+                 let mut session = Session::<NullIo>::local(
+                     server_,
+                     server_instance,
+@@ -247,7 +219,7 @@ async fn send_imip(
+                         To = to,
+                         Reason = format!("Server rejected MAIL-FROM: {}", error.trim()),
+                     );
+-                    return;
++                    return false;
+                 }
+ 
+                 // RCPT TO
+@@ -267,7 +239,7 @@ async fn send_imip(
+                         To = to,
+                         Reason = format!("Server rejected RCPT-TO: {}", error.trim()),
+                     );
+-                    return;
++                    return false;
+                 }
+ 
+                 // DATA
+@@ -282,6 +254,7 @@ async fn send_imip(
+                         DocumentId = document_id,
+                         QueueId = queue_id,
+                     );
++                    true
+                 } else {
+                     trc::event!(
+                         Calendar(trc::CalendarEvent::ItipMessageError),
+@@ -294,6 +267,7 @@ async fn send_imip(
+                             std::str::from_utf8(&response).unwrap().trim()
+                         ),
+                     );
++                    false
+                 }
+             })
+             .await
+@@ -301,12 +275,157 @@ async fn send_imip(
+                 trc::Error::new(trc::EventType::Server(trc::ServerEvent::ThreadError))
+                     .caused_by(trc::location!())
+             })?;
++            if accepted {
++                delivered_to.push(recipient.as_str());
++            }
++        }
++
++        // The sender's own copy, once for every recipient the message went to, in their Sent
++        // folder. Built without RSVP buttons: each recipient's are links that answer as THAT
++        // recipient, and a copy kept by the sender must not carry them.
++        if !delivered_to.is_empty() {
++            let tpl = build_itip_template(
++                server,
++                &account_info,
++                account_id,
++                document_id,
++                itip_message.from.as_str(),
++                None,
++                &summary,
++                &logo_cid,
++            )
++            .await?;
++            let message = build_imip_message(
++                server,
++                &sender_name,
++                itip_message.from.as_str(),
++                delivered_to,
++                &tpl,
++                summary.method(),
++                itip_message.i_calendar_data.as_str(),
++                &logo,
++            );
++            file_in_sent(server, sender_account_id, document_id, &message).await;
+         }
+     }
+ 
+     Ok(TaskResult::Success(vec![]))
+ }
+ 
++/// One iMIP message: the template as text and HTML, the iCalendar object as the message's
++/// calendar alternative, and the same object as an `event.ics` attachment.
++#[allow(clippy::too_many_arguments)]
++fn build_imip_message(
++    server: &Server,
++    sender_name: &str,
++    from: &str,
++    to: Vec<&str>,
++    tpl: &Details,
++    method: &str,
++    i_calendar_data: &str,
++    logo: &MimePart<'_>,
++) -> Vec<u8> {
++    let txt_body = html_to_text(&tpl.body);
++    MessageBuilder::new()
++        .from((sender_name, from))
++        .to(Address::new_list(to.into_iter().map(Address::from).collect()))
++        .header("Auto-Submitted", HeaderType::Text("auto-generated".into()))
++        .header("Reply-To", HeaderType::Text(from.into()))
++        .message_id(server.core.network.message_id())
++        .subject(&tpl.subject)
++        .body(MimePart::new(
++            ContentType::new("multipart/mixed"),
++            BodyPart::Multipart(vec![
++                MimePart::new(
++                    ContentType::new("multipart/related"),
++                    BodyPart::Multipart(vec![
++                        MimePart::new(
++                            ContentType::new("multipart/alternative"),
++                            BodyPart::Multipart(vec![
++                                MimePart::new(
++                                    ContentType::new("text/plain"),
++                                    BodyPart::Text(txt_body.into()),
++                                ),
++                                MimePart::new(
++                                    ContentType::new("text/html"),
++                                    BodyPart::Text(tpl.body.as_str().into()),
++                                ),
++                                MimePart::new(
++                                    ContentType::new("text/calendar")
++                                        .attribute("method", method)
++                                        .attribute("charset", "utf-8"),
++                                    BodyPart::Text(i_calendar_data.into()),
++                                ),
++                            ]),
++                        ),
++                        logo.clone(),
++                    ]),
++                ),
++                MimePart::new(
++                    ContentType::new("application/ics").attribute("name", "event.ics"),
++                    BodyPart::Text(i_calendar_data.into()),
++                )
++                .attachment("event.ics"),
++            ]),
++        ))
++        .write_to_vec()
++        .unwrap_or_default()
++}
++
++/// File the sender's copy of a scheduling message in their Sent mailbox, read. The message has
++/// already gone out by the time this runs, so a failure here is logged and never fails the
++/// task: a retried task would send every recipient the message again.
++async fn file_in_sent(server: &Server, account_id: u32, document_id: u32, message: &[u8]) {
++    let result = async {
++        let Some(sent_id) = server
++            .get_cached_messages(account_id)
++            .await
++            .caused_by(trc::location!())?
++            .mailbox_by_role(&SpecialUse::Sent)
++            .map(|m| m.document_id)
++        else {
++            trc::event!(
++                Calendar(trc::CalendarEvent::ItipMessageError),
++                AccountId = account_id,
++                DocumentId = document_id,
++                Reason = "The account has no Sent mailbox to keep its copy of a scheduling message in.",
++            );
++            return Ok(());
++        };
++        let access_token = server
++            .access_token(account_id)
++            .await
++            .caused_by(trc::location!())?
++            .build();
++        server
++            .email_ingest(IngestEmail {
++                raw_message: message,
++                message: MessageParser::new().parse(message),
++                blob_hash: None,
++                access_token: &access_token,
++                mailbox_ids: vec![sent_id],
++                keywords: vec![Keyword::Seen],
++                received_at: None,
++                source: IngestSource::Jmap {
++                    train_classifier: false,
++                },
++                session_id: 0,
++            })
++            .await
++            .map(|_| ())
++    }
++    .await;
++
++    if let Err(err) = result {
++        trc::error!(
++            err.account_id(account_id)
++                .document_id(document_id)
++                .caused_by(trc::location!())
++                .details("Failed to keep the sender's copy of an iMIP message in Sent")
++        );
++    }
++}
++
+ pub struct Details {
+     pub subject: String,
+     pub body: String,
+@@ -319,7 +438,7 @@ pub async fn build_itip_template(
+     account_id: u32,
+     document_id: u32,
+     from: &str,
+-    to: &str,
++    to: Option<&str>,
+     summary: &ItipSummary,
+     logo_cid: &str,
+ ) -> trc::Result<Details> {
+@@ -563,6 +682,7 @@ pub async fn build_itip_template(
+ 
+     // Add RSVP buttons
+     if matches!(summary, ItipSummary::Invite(_) | ItipSummary::Update { .. })
++        && let Some(to) = to
+         && let Some(rsvp_url) = server
+             .http_rsvp_url(account_id, account_info.name(), document_id, to)
+             .await
+-- 
+2.52.0
+

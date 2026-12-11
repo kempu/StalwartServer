@@ -8,7 +8,7 @@
 STALWART_REPO="https://github.com/stalwartlabs/stalwart.git"
 STALWART_TAG="v0.16.27"
 STALWART_COMMIT="aa47d8ef7bfba7200d3293198ac2592747b20e73"
-RELEASE="v0.16.27-kempu.2"
+RELEASE="v0.16.27-kempu.3"
 
 # What the search index holds. Bump it whenever a patch (or an upstream update) changes what is
 # written to the index, and never otherwise: it is baked into the image as the label
@@ -30,6 +30,8 @@ RELEASE="v0.16.27-kempu.2"
 # invalidation, rate-limit keys and bans, session lifetime, IMAP parsing and output, push error
 # handling and what account destruction removes (0013 deletes spam training samples, which are
 # registry entries and blobs, not index rows).
+# Still "1" with 0024 and 0025: they change which scheduling messages are sent and file a copy
+# of each in Sent through the ordinary ingest, which indexes it as it indexes any message.
 SEARCH_INDEX_FORMAT="1"
 
 # Upstream's own image of that release, which the harness measures as the stock baseline.

@@ -15,7 +15,9 @@ every full-text query with Postgres's own `tsvector` search. Each was measured a
 image before it was written, with the harness below. The third is about where spam is delivered,
 and the fourth about which mail is said to have an attachment. The fifth and sixth are about
 authentication: an OIDC directory that outlives its identity provider being down, and errors that
-never log a credential. The seventh is about who may subscribe to a collection someone shared.
+never log a credential. The seventh is about who may subscribe to a collection someone shared. `0024` and `0025`
+are about the scheduling mail the server sends: a copy kept in Sent, and an invitation for a guest an
+attendee adds.
 `0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
 1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
 instead: each is upstream's fix adapted to 0.16.27, and its commit message names the release it
@@ -46,9 +48,11 @@ comes from. Each patch's commit message says what it changes.
 | [`0021`](patches/0021-credential-set-own-type-only.patch) | `x:AppPassword/set` and `x:ApiKey/set` updated or destroyed any credential by id, so an app password or API key could change the account password or remove its TOTP. | Each reaches only credentials of its own type. (v1.2.1) |
 | [`0022`](patches/0022-mailbox-share-patch-needs-share-right.patch) | `Mailbox/set` required the share right for `shareWith` but not for a pointer patch into it, so a sharee without `mayShare` could change a mailbox's permissions. | Both need the share right. Only a sharee is asked: the owner, a member, and an impersonating administrator or service are not. (v1.2.1) |
 | [`0023`](patches/0023-imap-crlf-strings-as-literals.patch) | A mailbox name or other IMAP string holding CR or LF was sent as a quoted string, so a shared mailbox's name could inject response lines into another user's session. | Such a string is sent as a literal. (v1.2.1) |
+| [`0024`](patches/0024-scheduling-mail-kept-in-sent.patch) | The server writes and sends every scheduling email itself (an invitation, an update, a cancellation, an attendee's accept or decline), straight to the outgoing queue, and keeps no copy: nobody could see in their Sent folder what had been sent in their name. | Each scheduling message is also filed, read, in the Sent mailbox of the account it was sent from, once for all the recipients it reached, addressed to them. The copy carries no RSVP buttons, which are links that answer as one recipient. Filing the copy never fails the delivery task, which would send everyone the message again. |
+| [`0025`](patches/0025-attendee-added-guests-are-invited.patch) | A guest an attendee added to a meeting someone else organizes was kept on the attendee's copy and sent nothing: RFC 6638 gives an attendee no way to invite. | Those guests are sent the organizer's invitation (ORGANIZER unchanged), from the attendee, as a mail program forwards a meeting. A guest already on the meeting, the organizer and a delegate are not; the attendee's own reminders are not part of it; the reply to the organizer is unchanged. |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
-reindex once (`0003` to `0023` do not touch the index). The image says which index it writes: the label
+reindex once (`0003` to `0025` do not touch the index). The image says which index it writes: the label
 `io.github.kempu.stalwart-server.search-index-format` (from `SEARCH_INDEX_FORMAT` in
 `upstream.lock`) changes exactly when the index does, so a deployment can compare it with what
 its database was last reindexed to and reindex only then. The harness's `rollout` mode rehearses
@@ -75,7 +79,8 @@ that an unchanged rebuild never ends one; who counts as a sharee), `0009` in `-p
 settings file's mode), `0016` and `0023` in `-p imap_proto` (a token flood is refused; CR or LF
 goes out as a literal), `0020` in `-p utils` (an endless error body is read only to the limit),
 and `0021` and `0022` in `-p jmap` (which credentials each method reaches; which changes touch
-`shareWith`). The others change request handling that only a running server exercises.
+`shareWith`). `0025` carries tests in `cargo test -p groupware --lib scheduling::attendee`
+(who an attendee's change invites, and that their reminders are not sent). The others change request handling that only a running server exercises.
 
 ## Building
 

@@ -1,0 +1,232 @@
+From 9db3e6923fabb0ff124ab32b7dc0f0e4185d3b42 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:42:54 +0200
+Subject: [PATCH 25/25] groupware: guests an attendee adds to a meeting are
+ sent the invitation
+
+An attendee may add guests to their copy of a meeting someone else
+organizes. RFC 6638 gives an attendee no way to invite anyone, so the
+stored copy kept the guest and nobody heard of it: the person added
+received nothing, while the attendee's client said guests are told.
+
+Those guests are now sent the organizer's invitation, ORGANIZER
+unchanged, from the attendee, the way a mail program forwards a
+meeting: the same full REQUEST a new delegate is sent. A guest already
+on the meeting, the organizer and a delegate (invited with the
+delegation, as before) are not new guests. The attendee's own
+reminders are their own and are not sent. The reply to the organizer
+is unchanged, and an update that only adds guests sends only the
+invitation.
+
+Tests: cargo test -p groupware --lib scheduling::attendee
+---
+ crates/groupware/src/scheduling/attendee.rs | 167 +++++++++++++++++++-
+ 1 file changed, 163 insertions(+), 4 deletions(-)
+
+diff --git a/crates/groupware/src/scheduling/attendee.rs b/crates/groupware/src/scheduling/attendee.rs
+index fcf3d50..c47e1a1 100644
+--- a/crates/groupware/src/scheduling/attendee.rs
++++ b/crates/groupware/src/scheduling/attendee.rs
+@@ -234,13 +234,41 @@ pub(crate) fn attendee_handle_update(
+         }
+     }
+ 
++    // Guests the attendee added. RFC 6638 gives an attendee no way to invite anyone, so the
++    // stored copy kept them and nobody heard of it. They are sent the organizer's invitation,
++    // from the attendee, as a mail program forwards a meeting; the organizer's copy and the
++    // reply to the organizer are unchanged. A guest already on the event, the organizer, and a
++    // delegate (invited above, with the delegation) are not new guests.
++    let mut new_guests = AHashSet::new();
++    let mut guest_host = None;
++    let old_main = old_itip.components.get(&InstanceId::Main);
++    for (instance_id, instance) in &new_itip.components {
++        let Some(local_attendee) = instance.local_attendee() else {
++            continue;
++        };
++        let old_instance = old_itip.components.get(instance_id);
++        for guest in instance.external_attendees() {
++            let email = guest.email.email.as_str();
++            if guest.send_invite_messages()
++                && guest.delegated_from.is_empty()
++                && email != new_itip.organizer.email.email
++                && old_instance.is_none_or(|old| old.attendee_by_email(email).is_none())
++                && old_main.is_none_or(|old| old.attendee_by_email(email).is_none())
++            {
++                new_guests.insert(email);
++                guest_host = Some(&local_attendee.email.email);
++            }
++        }
++    }
++
++    let mut responses = Vec::new();
+     if let Some(from) = mail_from {
+         email_rcpt.insert(&new_itip.organizer.email.email);
+ 
+         // Add timezones if needed
+         itip_add_tz(&mut message, new_ical);
+ 
+-        let mut responses = vec![ItipMessage {
++        responses.push(ItipMessage {
+             from: from.to_string(),
+             from_organizer: false,
+             to: email_rcpt.into_iter().map(|e| e.to_string()).collect(),
+@@ -251,7 +279,7 @@ pub(crate) fn attendee_handle_update(
+                     .build_summary(Some(&new_itip.organizer), &[]),
+             },
+             message,
+-        }];
++        });
+ 
+         // Invite new delegates
+         if !new_delegates.is_empty() {
+@@ -269,10 +297,45 @@ pub(crate) fn attendee_handle_update(
+                 }
+             }
+         }
++    }
+ 
+-        Ok(responses)
+-    } else {
++    if let Some(from) = mail_from.or(guest_host).filter(|_| !new_guests.is_empty()) {
++        let new_guests = new_guests
++            .into_iter()
++            .map(|e| e.to_string())
++            .collect::<Vec<_>>();
++        if let Ok(messages_) = organizer_request_full(new_ical, &new_itip, None, true) {
++            for mut message in messages_ {
++                // The attendee's own reminders are theirs, not part of the meeting.
++                strip_alarms(&mut message.message);
++                message.from = from.to_string();
++                message.to = new_guests.clone();
++                message.from_organizer = false;
++                responses.push(message);
++            }
++        }
++    }
++
++    if responses.is_empty() {
+         Err(ItipError::NothingToSend)
++    } else {
++        Ok(responses)
++    }
++}
++
++/// Unlink every VALARM from the components that hold it, so it is not written.
++fn strip_alarms(ical: &mut ICalendar) {
++    let alarms = ical
++        .components
++        .iter()
++        .enumerate()
++        .filter(|(_, c)| c.component_type == ICalendarComponentType::VAlarm)
++        .map(|(id, _)| id as u32)
++        .collect::<AHashSet<_>>();
++    if !alarms.is_empty() {
++        for component in &mut ical.components {
++            component.component_ids.retain(|id| !alarms.contains(id));
++        }
+     }
+ }
+ 
+@@ -375,3 +438,99 @@ fn count_entry_names<'x>(entries: &'x ItipEntries<'x>) -> AHashMap<&'x ICalendar
+ fn name_count(counts: &AHashMap<&ICalendarProperty, usize>, name: &ICalendarProperty) -> usize {
+     counts.get(name).copied().unwrap_or(0)
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::scheduling::{ItipError, ItipMessage, event_update::itip_update};
++    use calcard::icalendar::ICalendar;
++
++    const ORGANIZER: &str = "ORGANIZER;CN=\"Alex Chen\":mailto:alex@example.com";
++
++    /// The attendee's copy: Alex organizes, Sam (this account) is invited, plus `extra`
++    /// ATTENDEE lines and an optional reminder of Sam's own.
++    fn event(sam_partstat: &str, extra: &[&str], alarm: bool) -> ICalendar {
++        let mut ics = format!(
++            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//EN\r\nBEGIN:VEVENT\r\n\
++             UID:planning-1\r\nSEQUENCE:0\r\nDTSTAMP:20260101T090000Z\r\n\
++             DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\nSUMMARY:Planning\r\n\
++             {ORGANIZER}\r\n\
++             ATTENDEE;PARTSTAT=ACCEPTED:mailto:alex@example.com\r\n\
++             ATTENDEE;PARTSTAT={sam_partstat};RSVP=TRUE:mailto:sam@example.com\r\n"
++        );
++        for line in extra {
++            ics.push_str(line);
++            ics.push_str("\r\n");
++        }
++        if alarm {
++            ics.push_str("BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nDESCRIPTION:Mine\r\nEND:VALARM\r\n");
++        }
++        ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
++        ICalendar::parse(&ics).expect("valid iCalendar")
++    }
++
++    fn update(
++        old: ICalendar,
++        mut new: ICalendar,
++    ) -> Result<Vec<ItipMessage<ICalendar>>, ItipError> {
++        itip_update(&mut new, &old, &["sam@example.com".to_string()])
++    }
++
++    const KIM: &str = "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:kim@example.org";
++    const RAY: &str = "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:ray@example.net";
++
++    #[test]
++    fn accepting_and_adding_a_guest_replies_and_invites_the_guest() {
++        let messages = update(
++            event("NEEDS-ACTION", &[], false),
++            event("ACCEPTED", &[KIM], true),
++        )
++        .expect("messages");
++        assert_eq!(messages.len(), 2);
++
++        let reply = &messages[0];
++        assert_eq!(reply.from, "sam@example.com");
++        assert_eq!(reply.to, vec!["alex@example.com".to_string()]);
++        assert!(reply.message.to_string().contains("METHOD:REPLY"));
++
++        let invite = &messages[1];
++        assert_eq!(invite.from, "sam@example.com");
++        assert!(!invite.from_organizer, "the attendee bumps no schedule tag");
++        assert_eq!(invite.to, vec!["kim@example.org".to_string()]);
++        let ics = invite.message.to_string();
++        assert!(ics.contains("METHOD:REQUEST"), "{ics}");
++        assert!(ics.contains("mailto:alex@example.com"), "the organizer stays the organizer");
++        assert!(ics.contains("UID:planning-1"));
++        assert!(!ics.contains("VALARM"), "the attendee's own reminder is not sent: {ics}");
++    }
++
++    #[test]
++    fn adding_a_guest_alone_sends_only_the_invitation() {
++        let messages = update(
++            event("ACCEPTED", &[RAY], false),
++            event("ACCEPTED", &[RAY, KIM], false),
++        )
++        .expect("messages");
++        assert_eq!(messages.len(), 1);
++        assert_eq!(messages[0].to, vec!["kim@example.org".to_string()]);
++        assert!(messages[0].message.to_string().contains("METHOD:REQUEST"));
++    }
++
++    #[test]
++    fn a_guest_already_on_the_event_is_not_invited_again() {
++        let messages = update(
++            event("NEEDS-ACTION", &[RAY], false),
++            event("ACCEPTED", &[RAY], false),
++        )
++        .expect("messages");
++        assert_eq!(messages.len(), 1, "the reply only");
++        assert_eq!(messages[0].to, vec!["alex@example.com".to_string()]);
++    }
++
++    #[test]
++    fn no_change_sends_nothing() {
++        assert!(matches!(
++            update(event("ACCEPTED", &[RAY], false), event("ACCEPTED", &[RAY], false)),
++            Err(ItipError::NothingToSend)
++        ));
++    }
++}
+-- 
+2.52.0
+
