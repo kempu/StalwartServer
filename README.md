@@ -15,9 +15,9 @@ every full-text query with Postgres's own `tsvector` search. Each was measured a
 image before it was written, with the harness below. The third is about where spam is delivered,
 and the fourth about which mail is said to have an attachment. The fifth and sixth are about
 authentication: an OIDC directory that outlives its identity provider being down, and errors that
-never log a credential. The seventh is about who may subscribe to a collection someone shared. `0024` and `0025`
-are about the scheduling mail the server sends: a copy kept in Sent, and an invitation for a guest an
-attendee adds.
+never log a credential. The seventh is about who may subscribe to a collection someone shared. `0024` to `0026`
+are about the scheduling mail the server sends: a copy kept in Sent, an invitation for a guest an
+attendee adds, and meeting notes written as rich text.
 `0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
 1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
 instead: each is upstream's fix adapted to 0.16.27, and its commit message names the release it
@@ -50,9 +50,10 @@ comes from. Each patch's commit message says what it changes.
 | [`0023`](patches/0023-imap-crlf-strings-as-literals.patch) | A mailbox name or other IMAP string holding CR or LF was sent as a quoted string, so a shared mailbox's name could inject response lines into another user's session. | Such a string is sent as a literal. (v1.2.1) |
 | [`0024`](patches/0024-scheduling-mail-kept-in-sent.patch) | The server writes and sends every scheduling email itself (an invitation, an update, a cancellation, an attendee's accept or decline), straight to the outgoing queue, and keeps no copy: nobody could see in their Sent folder what had been sent in their name. | Each scheduling message is also filed, read, in the Sent mailbox of the account it was sent from, once for all the recipients it reached, addressed to them. The copy carries no RSVP buttons, which are links that answer as one recipient. Filing the copy never fails the delivery task, which would send everyone the message again. |
 | [`0025`](patches/0025-attendee-added-guests-are-invited.patch) | A guest an attendee added to a meeting someone else organizes was kept on the attendee's copy and sent nothing: RFC 6638 gives an attendee no way to invite. | Those guests are sent the organizer's invitation (ORGANIZER unchanged), from the attendee, as a mail program forwards a meeting. A guest already on the meeting, the organizer and a delegate are not; the attendee's own reminders are not part of it; the reply to the organizer is unchanged. |
+| [`0026`](patches/0026-rich-text-meeting-notes-reach-guests.patch) | A client that writes an event's notes as rich text (`descriptionContentType: "text/html"`) stores them as an RFC 9073 `STYLED-DESCRIPTION` with no `DESCRIPTION`. The scheduling messages carried that alone, which most mail programs (Gmail, Outlook) do not read, so guests never saw the notes, and the email's Description line was empty. A change to it was not a change at all: an organizer who edited only the notes sent nothing. | A notes edit sends the guests an update (without bumping `SEQUENCE`, as for `DESCRIPTION`). Every invitation, update and cancellation the organizer sends for such an event also carries the notes as a plain-text `DESCRIPTION`, marked `DERIVED`, and the email shows them. The stored event is unchanged; an attendee's own notes stay theirs and send nothing, as before. |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
-reindex once (`0003` to `0025` do not touch the index). The image says which index it writes: the label
+reindex once (`0003` to `0026` do not touch the index). The image says which index it writes: the label
 `io.github.kempu.stalwart-server.search-index-format` (from `SEARCH_INDEX_FORMAT` in
 `upstream.lock`) changes exactly when the index does, so a deployment can compare it with what
 its database was last reindexed to and reindex only then. The harness's `rollout` mode rehearses
@@ -80,7 +81,10 @@ settings file's mode), `0016` and `0023` in `-p imap_proto` (a token flood is re
 goes out as a literal), `0020` in `-p utils` (an endless error body is read only to the limit),
 and `0021` and `0022` in `-p jmap` (which credentials each method reaches; which changes touch
 `shareWith`). `0025` carries tests in `cargo test -p groupware --lib scheduling::attendee`
-(who an attendee's change invites, and that their reminders are not sent). The others change request handling that only a running server exercises.
+(who an attendee's change invites, and that their reminders are not sent), and `0026` in
+`cargo test -p groupware --lib scheduling::organizer` (a notes-only edit of rich-text notes sends
+the guest an update, and the invitation, update and cancellation carry the notes as plain text)
+and `scheduling::attendee` (an attendee may still write rich-text notes of their own). The others change request handling that only a running server exercises.
 
 ## Building
 
@@ -189,17 +193,21 @@ someone else. Run it with the image being deployed, and on every upstream update
 ### The scheduling harness
 
 ```sh
-harness/run.sh scheduling stock            # upstream's image: no Sent copy, nothing to a guest
+harness/run.sh scheduling stock            # upstream's image: no Sent copy, nothing to a guest,
+                                           # no plain notes, no update for a notes-only edit
 harness/run.sh scheduling patched IMAGE    # a patched image
 ```
 
-`scheduling` measures `0024` and `0025` on a running server, with an organizer and an attendee
+`scheduling` measures `0024` to `0026` on a running server, with an organizer and an attendee
 on one domain: that the organizer's invitation reaches the attendee, and that one copy of it is
 filed, read, in the organizer's Sent, addressed to the attendee, carrying the calendar object and
 no RSVP link; then that when the attendee accepts and adds a guest on another domain, the
 attendee's Sent holds the reply to the organizer and the invitation to the guest, sent from the
 attendee and without RSVP links. A copy is filed only for a message the queue accepted, so the
-guest's copy is the proof it was sent. Run it with the image being deployed, and on every
+guest's copy is the proof it was sent. Then the organizer invites the attendee to a meeting whose
+notes are HTML and edits only the notes: the invitation's calendar object carries the notes as a
+plain `DESCRIPTION`, the edit sends the attendee an update that carries the new notes the same
+way and keeps the sequence, its email shows them, and the attendee's event holds the new notes. Run it with the image being deployed, and on every
 upstream update.
 
 ## Hygiene

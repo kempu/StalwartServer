@@ -1,0 +1,453 @@
+From b0f3a7eea50be7c464f559f1f7c39c3280429d68 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:56:32 +0200
+Subject: [PATCH 26/26] groupware: rich-text meeting notes reach the guests,
+ and a notes edit sends an update
+
+A JMAP client that writes an event's description with
+descriptionContentType "text/html" stores it as an RFC 9073
+STYLED-DESCRIPTION and no DESCRIPTION. Upstream then:
+
+- did not count a STYLED-DESCRIPTION change as a change: the iTIP
+  snapshot tracks DESCRIPTION only, so an organizer who edited only
+  the notes ended in NothingToSend (logged at debug level), and no
+  guest was told;
+- sent invitations, updates and cancellations carrying the
+  STYLED-DESCRIPTION alone, which most mail programs do not read, so
+  guests never saw the notes;
+- left the email's Description line empty, since the summary reads
+  DESCRIPTION only.
+
+The snapshot now tracks STYLED-DESCRIPTION, so a notes edit sends the
+guests a REQUEST; as for DESCRIPTION, it does not bump SEQUENCE. Each
+component the organizer exports (the full request, a partial update,
+a cancellation, and the invitation an attendee forwards to a guest
+they add) that has a STYLED-DESCRIPTION and no DESCRIPTION also
+carries a plain-text DESCRIPTION, marked DERIVED=TRUE as RFC 9073
+describes, so a client that reads the styled notes keeps them. HTML
+is reduced to text with mail-parser's html_to_text, which the tree
+already builds (only groupware's own dependency list changes in
+Cargo.lock); any other text type is used as it is. The summary takes
+its Description from the same text, so the email shows the notes.
+Only the exported message gets the DESCRIPTION; the stored event is
+never changed.
+
+An attendee's replies are unchanged. An attendee may still change
+STYLED-DESCRIPTION on their own copy, as they may DESCRIPTION, and it
+sends nothing.
+
+Tests: cargo test -p groupware --lib -- scheduling::organizer scheduling::attendee
+---
+ Cargo.lock                                    |   1 +
+ crates/groupware/Cargo.toml                   |   1 +
+ crates/groupware/src/scheduling/attendee.rs   |  12 ++
+ .../groupware/src/scheduling/event_cancel.rs  |   5 +-
+ crates/groupware/src/scheduling/itip.rs       |  79 +++++++-
+ crates/groupware/src/scheduling/organizer.rs  | 169 ++++++++++++++++++
+ crates/groupware/src/scheduling/snapshot.rs   |  13 ++
+ 7 files changed, 270 insertions(+), 10 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index f27aa76..3d63e0d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3022,6 +3022,7 @@ dependencies = [
+  "icu_plurals",
+  "icu_provider",
+  "indexmap 2.14.2",
++ "mail-parser",
+  "nlp",
+  "percent-encoding",
+  "registry",
+diff --git a/crates/groupware/Cargo.toml b/crates/groupware/Cargo.toml
+index 6b53b8f..22c210d 100644
+--- a/crates/groupware/Cargo.toml
++++ b/crates/groupware/Cargo.toml
+@@ -12,6 +12,7 @@ trc = { path = "../trc" }
+ nlp = { path = "../nlp" }
+ registry = { path = "../registry" }
+ calcard = { version = "0.3", features = ["rkyv"] }
++mail-parser = { version = "0.11" }
+ hashify = "0.2"
+ rkyv = { version = "0.8.18", features = ["little_endian"] }
+ percent-encoding = "2.3.2"
+diff --git a/crates/groupware/src/scheduling/attendee.rs b/crates/groupware/src/scheduling/attendee.rs
+index c47e1a1..711fac3 100644
+--- a/crates/groupware/src/scheduling/attendee.rs
++++ b/crates/groupware/src/scheduling/attendee.rs
+@@ -526,6 +526,18 @@ mod tests {
+         assert_eq!(messages[0].to, vec!["alex@example.com".to_string()]);
+     }
+ 
++    #[test]
++    fn an_attendee_may_still_write_html_notes_of_their_own() {
++        let notes = "STYLED-DESCRIPTION;FMTTYPE=text/html:<p>Mine</p>";
++        assert!(matches!(
++            update(
++                event("ACCEPTED", &[], false),
++                event("ACCEPTED", &[notes], false)
++            ),
++            Err(ItipError::NothingToSend)
++        ));
++    }
++
+     #[test]
+     fn no_change_sends_nothing() {
+         assert!(matches!(
+diff --git a/crates/groupware/src/scheduling/event_cancel.rs b/crates/groupware/src/scheduling/event_cancel.rs
+index 27eac0a..fe3c2e3 100644
+--- a/crates/groupware/src/scheduling/event_cancel.rs
++++ b/crates/groupware/src/scheduling/event_cancel.rs
+@@ -7,7 +7,7 @@
+ use crate::scheduling::{
+     InstanceId, ItipError, ItipMessage, ItipSummary,
+     attendee::attendee_decline,
+-    itip::{itip_add_tz, itip_build_envelope},
++    itip::{itip_add_tz, itip_build_envelope, itip_derived_description},
+     snapshot::itip_snapshot,
+ };
+ use ahash::AHashSet;
+@@ -178,6 +178,9 @@ pub(crate) fn build_cancel_component(
+             })
+             .cloned(),
+     );
++    cancel_comp
++        .entries
++        .extend(itip_derived_description(component));
+ 
+     cancel_comp
+ }
+diff --git a/crates/groupware/src/scheduling/itip.rs b/crates/groupware/src/scheduling/itip.rs
+index 8191e3f..7e9d312 100644
+--- a/crates/groupware/src/scheduling/itip.rs
++++ b/crates/groupware/src/scheduling/itip.rs
+@@ -15,6 +15,7 @@ use calcard::{
+     },
+ };
+ use common::PROD_ID;
++use mail_parser::decoders::html::html_to_text;
+ use registry::schema::structs::{
+     Task, TaskCalendarItipContents, TaskCalendarItipMessage, TaskStatus,
+ };
+@@ -327,20 +328,78 @@ pub(crate) fn itip_export_component(
+         }
+     }
+ 
+-    if matches!(export_as, ItipExportAs::Attendee(_)) {
+-        comp.entries.push(ICalendarEntry {
+-            name: ICalendarProperty::RequestStatus,
+-            params: vec![],
+-            values: vec![
+-                ICalendarValue::Text("2.0".to_string()),
+-                ICalendarValue::Text("Success".to_string()),
+-            ],
+-        });
++    match export_as {
++        ItipExportAs::Attendee(_) => {
++            comp.entries.push(ICalendarEntry {
++                name: ICalendarProperty::RequestStatus,
++                params: vec![],
++                values: vec![
++                    ICalendarValue::Text("2.0".to_string()),
++                    ICalendarValue::Text("Success".to_string()),
++                ],
++            });
++        }
++        ItipExportAs::Organizer(_) => {
++            comp.entries.extend(itip_derived_description(component));
++        }
+     }
+ 
+     comp
+ }
+ 
++/// The notes of a component whose only description is a STYLED-DESCRIPTION, as plain text.
++///
++/// A JMAP client that writes `descriptionContentType: "text/html"` stores the notes as an
++/// RFC 9073 STYLED-DESCRIPTION and no DESCRIPTION, and most mail programs read only
++/// DESCRIPTION. HTML is reduced to its text, any other text type is used as it is. `None` when
++/// the component has a DESCRIPTION of its own, or no STYLED-DESCRIPTION held as text.
++pub(crate) fn itip_styled_description_text(component: &ICalendarComponent) -> Option<String> {
++    let mut styled = None;
++    for entry in &component.entries {
++        match entry.name {
++            ICalendarProperty::Description => return None,
++            ICalendarProperty::StyledDescription if styled.is_none() => styled = Some(entry),
++            _ => {}
++        }
++    }
++    let entry = styled?;
++    let Some(ICalendarValue::Text(value)) = entry.values.first() else {
++        return None;
++    };
++    let text = match entry.parameter(&ICalendarParameterName::Fmttype) {
++        None => value.clone(),
++        Some(fmttype) => {
++            let media_type = fmttype
++                .as_text()?
++                .split(';')
++                .next()
++                .unwrap_or_default()
++                .trim()
++                .to_ascii_lowercase();
++            if media_type == "text/html" {
++                html_to_text(value)
++            } else if media_type.starts_with("text/") {
++                value.clone()
++            } else {
++                return None;
++            }
++        }
++    };
++    let text = text.trim();
++    (!text.is_empty()).then(|| text.to_string())
++}
++
++/// The DESCRIPTION a scheduling message carries for a component whose notes are only a
++/// STYLED-DESCRIPTION: their plain text, marked DERIVED (RFC 9073) so a client that reads the
++/// styled one keeps it. Built for the message only; the stored event is never changed.
++pub(crate) fn itip_derived_description(component: &ICalendarComponent) -> Option<ICalendarEntry> {
++    itip_styled_description_text(component).map(|text| ICalendarEntry {
++        name: ICalendarProperty::Description,
++        params: vec![ICalendarParameter::derived(true)],
++        values: vec![ICalendarValue::Text(text)],
++    })
++}
++
+ pub(crate) fn itip_finalize(ical: &mut ICalendar, scheduling_object_ids: &[u16]) {
+     for comp in ical.components.iter_mut() {
+         if comp.component_type.is_scheduling_object() {
+@@ -411,6 +470,7 @@ pub(crate) fn can_attendee_modify_property(
+                 ICalendarProperty::Exdate
+                     | ICalendarProperty::Summary
+                     | ICalendarProperty::Description
++                    | ICalendarProperty::StyledDescription
+                     | ICalendarProperty::Comment
+             )
+         }
+@@ -419,6 +479,7 @@ pub(crate) fn can_attendee_modify_property(
+             ICalendarProperty::Exdate
+                 | ICalendarProperty::Summary
+                 | ICalendarProperty::Description
++                | ICalendarProperty::StyledDescription
+                 | ICalendarProperty::Status
+                 | ICalendarProperty::PercentComplete
+                 | ICalendarProperty::Completed
+diff --git a/crates/groupware/src/scheduling/organizer.rs b/crates/groupware/src/scheduling/organizer.rs
+index 265b17e..7d06c62 100644
+--- a/crates/groupware/src/scheduling/organizer.rs
++++ b/crates/groupware/src/scheduling/organizer.rs
+@@ -401,3 +401,172 @@ pub(crate) fn organizer_request_full(
+         Err(ItipError::NothingToSend)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::scheduling::{
++        ItipField, ItipMessage, ItipSummary, ItipValue, event_cancel::itip_cancel,
++        event_create::itip_create, event_update::itip_update,
++    };
++    use calcard::icalendar::{ICalendar, ICalendarComponentType, ICalendarProperty};
++
++    const HTML_AGENDA: &str = "STYLED-DESCRIPTION;FMTTYPE=text/html:<p>Agenda</p>";
++    const HTML_AGENDA_FIGURES: &str = "STYLED-DESCRIPTION;FMTTYPE=text/html:<p>Agenda</p>\
++        <p>Bring the <b>figures</b> &amp\\; slides</p>";
++
++    /// Alex (this account) organizes and invites Kim, on another domain. `notes` are the
++    /// event's description lines.
++    fn event(notes: &[&str]) -> ICalendar {
++        let mut ics = String::from(
++            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//EN\r\nBEGIN:VEVENT\r\n\
++             UID:review-1\r\nSEQUENCE:0\r\nDTSTAMP:20260101T090000Z\r\n\
++             DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\nSUMMARY:Design review\r\n\
++             ORGANIZER;CN=\"Alex Chen\":mailto:alex@example.com\r\n\
++             ATTENDEE;PARTSTAT=ACCEPTED:mailto:alex@example.com\r\n\
++             ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:kim@example.org\r\n",
++        );
++        for line in notes {
++            ics.push_str(line);
++            ics.push_str("\r\n");
++        }
++        ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
++        ICalendar::parse(&ics).expect("valid iCalendar")
++    }
++
++    fn accounts() -> Vec<String> {
++        vec!["alex@example.com".to_string()]
++    }
++
++    /// Every DESCRIPTION on the events of `ical`: its text, and whether it is marked DERIVED.
++    fn descriptions(ical: &ICalendar) -> Vec<(String, bool)> {
++        ical.components
++            .iter()
++            .filter(|c| c.component_type == ICalendarComponentType::VEvent)
++            .flat_map(|c| c.entries.iter())
++            .filter(|e| e.name == ICalendarProperty::Description)
++            .map(|e| {
++                (
++                    e.values
++                        .first()
++                        .and_then(|v| v.as_text())
++                        .unwrap()
++                        .to_string(),
++                    e.is_derived(),
++                )
++            })
++            .collect()
++    }
++
++    /// The Description lines of an email body's summary.
++    fn described(fields: &[ItipField]) -> Vec<&str> {
++        fields
++            .iter()
++            .filter(|f| f.name == ICalendarProperty::Description)
++            .map(|f| match &f.value {
++                ItipValue::Text(text) => text.as_str(),
++                other => panic!("a description that is not text: {other:?}"),
++            })
++            .collect()
++    }
++
++    fn only(messages: Vec<ItipMessage<ICalendar>>) -> ItipMessage<ICalendar> {
++        assert_eq!(messages.len(), 1, "one message");
++        messages.into_iter().next().unwrap()
++    }
++
++    #[test]
++    fn a_notes_only_html_edit_sends_the_guest_an_update_with_plain_notes() {
++        let mut new = event(&[HTML_AGENDA_FIGURES]);
++        let message = only(
++            itip_update(&mut new, &event(&[HTML_AGENDA]), &accounts())
++                .expect("a change to the notes is a change"),
++        );
++        assert_eq!(message.from, "alex@example.com");
++        assert_eq!(message.to, vec!["kim@example.org".to_string()]);
++        let ics = message.message.to_string();
++        assert!(ics.contains("METHOD:REQUEST"), "{ics}");
++        assert!(
++            ics.contains("SEQUENCE:0"),
++            "notes do not bump the sequence: {ics}"
++        );
++        assert!(
++            ics.contains("STYLED-DESCRIPTION"),
++            "the styled notes are kept: {ics}"
++        );
++        assert_eq!(
++            descriptions(&message.message),
++            vec![("Agenda\nBring the figures & slides".to_string(), true)]
++        );
++
++        let ItipSummary::Update {
++            current, previous, ..
++        } = &message.summary
++        else {
++            panic!("an update summary: {:?}", message.summary);
++        };
++        assert_eq!(
++            described(current),
++            vec!["Agenda\nBring the figures & slides"]
++        );
++        assert_eq!(described(previous), vec!["Agenda"]);
++
++        assert!(
++            descriptions(&new).is_empty(),
++            "the stored event is not changed"
++        );
++        assert!(new.to_string().contains("SEQUENCE:0"));
++    }
++
++    #[test]
++    fn the_invitation_carries_plain_notes_and_an_own_description_wins() {
++        let message = only(itip_create(&mut event(&[HTML_AGENDA]), &accounts()).expect("invite"));
++        assert_eq!(
++            descriptions(&message.message),
++            vec![("Agenda".to_string(), true)]
++        );
++        let ItipSummary::Invite(fields) = &message.summary else {
++            panic!("an invitation summary: {:?}", message.summary);
++        };
++        assert_eq!(described(fields), vec!["Agenda"]);
++
++        let plain = only(
++            itip_create(
++                &mut event(&["STYLED-DESCRIPTION;FMTTYPE=text/plain:Line <one>"]),
++                &accounts(),
++            )
++            .expect("invite"),
++        );
++        assert_eq!(
++            descriptions(&plain.message),
++            vec![("Line <one>".to_string(), true)],
++            "text/plain is used as it is"
++        );
++
++        let own = only(
++            itip_create(
++                &mut event(&["DESCRIPTION:Written by hand", HTML_AGENDA]),
++                &accounts(),
++            )
++            .expect("invite"),
++        );
++        assert_eq!(
++            descriptions(&own.message),
++            vec![("Written by hand".to_string(), false)]
++        );
++        let ItipSummary::Invite(fields) = &own.summary else {
++            panic!("an invitation summary: {:?}", own.summary);
++        };
++        assert_eq!(described(fields), vec!["Written by hand"]);
++    }
++
++    #[test]
++    fn cancelling_a_meeting_with_html_notes_carries_plain_notes() {
++        let message =
++            itip_cancel(&event(&[HTML_AGENDA_FIGURES]), &accounts(), true).expect("cancel");
++        assert!(message.message.to_string().contains("METHOD:CANCEL"));
++        assert_eq!(
++            descriptions(&message.message),
++            vec![("Agenda\nBring the figures & slides".to_string(), true)]
++        );
++    }
++}
+diff --git a/crates/groupware/src/scheduling/snapshot.rs b/crates/groupware/src/scheduling/snapshot.rs
+index c262431..e96fde7 100644
+--- a/crates/groupware/src/scheduling/snapshot.rs
++++ b/crates/groupware/src/scheduling/snapshot.rs
+@@ -7,6 +7,7 @@
+ use crate::scheduling::{
+     Attendee, Email, InstanceId, ItipDateTime, ItipEntry, ItipEntryValue, ItipError, ItipField,
+     ItipParticipant, ItipSnapshot, ItipSnapshots, ItipTime, ItipValue, Organizer, RecurrenceId,
++    itip::itip_styled_description_text,
+ };
+ use ahash::AHashMap;
+ use calcard::icalendar::{
+@@ -301,6 +302,7 @@ pub fn itip_snapshot<'x, 'y>(
+                     | ICalendarProperty::Conference
+                     | ICalendarProperty::Summary
+                     | ICalendarProperty::Description
++                    | ICalendarProperty::StyledDescription
+                     | ICalendarProperty::Priority
+                     | ICalendarProperty::PercentComplete
+                     | ICalendarProperty::Completed => {
+@@ -442,6 +444,17 @@ impl ItipSnapshot<'_> {
+             }
+         }
+ 
++        // Notes written only as a STYLED-DESCRIPTION are shown as their plain text.
++        if let Some(text) = itip_styled_description_text(self.comp) {
++            let field = ItipField {
++                name: ICalendarProperty::Description,
++                value: ItipValue::Text(text),
++            };
++            if !skip_fields.contains(&field) {
++                fields.push(field);
++            }
++        }
++
+         if let Some(organizer) = include_guests {
+             let mut attendees = Vec::with_capacity(self.attendees.len());
+             for attendee in &self.attendees {
+-- 
+2.52.0
+

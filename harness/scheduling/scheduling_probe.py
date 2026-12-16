@@ -2,7 +2,7 @@
 """The scheduling probe: what the server does with the mail a calendar change sends.
 
 The server writes and queues every scheduling message itself (iMIP): the organizer's invitation,
-an attendee's reply. Two claims about that are measured here, never read from source:
+an attendee's reply. Three claims about that are measured here, never read from source:
 
   1. A copy of each scheduling message is kept, read, in the Sent mailbox of the account it was
      sent from, addressed to the recipients it went to, and without the RSVP links the
@@ -12,6 +12,11 @@ an attendee's reply. Two claims about that are measured here, never read from so
      invitation, from the attendee (patch 0025). Upstream stores the guest and sends nothing.
      The guest is on another domain, so it is observed through the attendee's Sent copy, which
      is filed only for a message the queue accepted.
+  3. Notes written as HTML reach the guests (patch 0026). A JMAP client that sets
+     `descriptionContentType: "text/html"` stores the notes as a STYLED-DESCRIPTION alone, which
+     most mail programs do not read. The invitation and every update carry a plain-text
+     DESCRIPTION too, and an edit of the notes alone sends the guests an update. Upstream sends
+     the STYLED-DESCRIPTION only, and nothing at all for a notes-only edit.
 
 The organizer and the attendee are two accounts on the harness domain, so the invitation is
 delivered and auto-added to the attendee's calendar like any local invitation. Run through
@@ -25,6 +30,7 @@ import os
 import re
 import sys
 import time
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import probe as p  # noqa: E402  (the search harness's JMAP plumbing)
@@ -34,6 +40,10 @@ MAIL = p.MAIL
 PEOPLE = ["organizer", "attendee"]
 GUEST = "guest@guests.example.net"
 TITLE = "Quarterly planning harnessmarker"
+NOTES_TITLE = "Design review notesmarker"
+NOTES_BEFORE = "<p>Agenda</p>"
+NOTES_AFTER = "<p>Agenda</p><p>Bring the <b>figures</b> &amp; slides</p>"
+NOTES_TEXT = "Bring the figures & slides"
 # How long a stock run waits to be sure nothing arrives. A patched run stops as soon as it does.
 QUIET = 25
 
@@ -88,6 +98,28 @@ def messages(who, acc, box):
 
 def html(msg):
     return "".join(v.get("value", "") for v in (msg.get("bodyValues") or {}).values())
+
+
+def calendar_object(who, acc, msg):
+    """The text/calendar part a scheduling message carries, unfolded, or None."""
+    part = next((a for a in msg.get("attachments") or []
+                 if (a.get("type") or "").startswith(("text/calendar", "application/ics"))), None)
+    if part is None:
+        return None
+    req = urllib.request.Request(f"{p.BASE}/jmap/download/{acc}/{part['blobId']}/invite.ics",
+                                 headers={"Authorization": auth(who)})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read().decode("utf-8", "replace").replace("\r\n ", "").replace("\r\n\t", "")
+
+
+def descriptions(ics):
+    """The DESCRIPTION lines of a calendar object (not STYLED-DESCRIPTION)."""
+    return re.findall(r"^DESCRIPTION[;:].*$", ics or "", re.MULTILINE)
+
+
+def sequence(ics):
+    found = re.search(r"^SEQUENCE:(\d+)", ics or "", re.MULTILINE)
+    return int(found.group(1)) if found else 0
 
 
 def rsvp_links(text):
@@ -197,7 +229,79 @@ def main(mode):
     else:
         expect(not sent, f"stock keeps no copy in the attendee's Sent (holds {len(sent)})")
 
+    notes(patched, org, att, att_inbox, cal)
     return report(mode)
+
+
+def notes(patched, org, att, att_inbox, cal):
+    """3. The organizer writes the notes as HTML, then edits only the notes."""
+    created = p.call(CAL, ["CalendarEvent/set", {"accountId": org, "sendSchedulingMessages": True, "create": {"n": {
+        "@type": "Event", "calendarIds": {cal: True}, "title": NOTES_TITLE,
+        "description": NOTES_BEFORE, "descriptionContentType": "text/html",
+        "start": "2027-03-02T10:00:00", "duration": "PT1H", "timeZone": "Europe/Berlin",
+        "organizerCalendarAddress": f"mailto:{addr('organizer')}",
+        "participants": {
+            "me": participant(addr("organizer"), {"owner": True, "attendee": True}, "accepted", False),
+            "p0": participant(addr("attendee"), {"attendee": True}, "needs-action", True),
+        },
+    }}}, "s"], auth=auth("organizer"))
+    org_event = created["s"]["created"]["n"]["id"]
+
+    def received():
+        return [m for m in messages("attendee", att, att_inbox) if NOTES_TITLE in (m.get("subject") or "")]
+    got = wait("the invitation with HTML notes", received, lambda got: len(got) >= 1, True)
+    expect(len(got) == 1, f"the attendee receives the invitation with HTML notes ({len(got)})")
+    if not got:
+        return
+    invite_ics = calendar_object("attendee", att, got[0]) or ""
+    lines = descriptions(invite_ics)
+    if patched:
+        expect(len(lines) == 1 and "Agenda" in lines[0],
+               f"  its calendar object carries the notes as a plain DESCRIPTION: {lines}")
+    else:
+        expect(not lines, f"stock: its calendar object carries no DESCRIPTION: {lines}")
+
+    # The invitation reached the attendee's calendar before the organizer edits it.
+    def att_event():
+        ids = p.call(CAL, ["CalendarEvent/query", {"accountId": att, "filter": {"title": "Design review"}}, "q"],
+                     auth=auth("attendee"))["q"]["ids"]
+        return ids[0] if ids else None
+    event_id = None
+    deadline = time.time() + 60
+    while time.time() < deadline and not (event_id := att_event()):
+        time.sleep(2)
+    expect(event_id is not None, "the invitation with HTML notes is in the attendee's calendar")
+
+    # The organizer changes the notes and nothing else.
+    p.call(CAL, ["CalendarEvent/set", {"accountId": org, "sendSchedulingMessages": True, "update": {org_event: {
+        "description": NOTES_AFTER,
+    }}}, "u"], auth=auth("organizer"))
+
+    got = wait("the update for the notes", received, lambda got: len(got) >= 2, patched)
+    if not patched:
+        expect(len(got) == 1, f"stock sends nothing for a notes-only edit ({len(got) - 1} update(s))")
+        return
+    expect(len(got) == 2, f"a notes-only edit sends the attendee an update ({len(got) - 1} update(s))")
+    if len(got) < 2:
+        return
+    objects = [(m, calendar_object("attendee", att, m) or "") for m in got]
+    update = next(((m, ics) for m, ics in objects if any(NOTES_TEXT in line for line in descriptions(ics))), None)
+    expect(update is not None, "  its calendar object carries the new notes as a plain DESCRIPTION: "
+                               f"{[descriptions(ics) for _, ics in objects]}")
+    if update is not None:
+        msg, ics = update
+        expect("METHOD:REQUEST" in ics, "  the update is a REQUEST")
+        expect(len(descriptions(ics)) == 1, f"  with one DESCRIPTION: {descriptions(ics)}")
+        expect(sequence(ics) == sequence(invite_ics),
+               f"  and keeps the invitation's sequence ({sequence(invite_ics)} -> {sequence(ics)})")
+        expect("figures" in html(msg), "  its email body shows the new notes")
+
+    if event_id is not None:
+        ev = wait("the new notes in the attendee's calendar", lambda: p.call(CAL, ["CalendarEvent/get", {
+            "accountId": att, "ids": [event_id], "properties": ["description", "descriptionContentType"]}, "g"],
+            auth=auth("attendee"))["g"]["list"][0], lambda ev: "figures" in (ev.get("description") or ""), True)
+        expect("figures" in (ev.get("description") or "") and ev.get("descriptionContentType") == "text/html",
+               f"  the attendee's event holds the new HTML notes: {ev}")
 
 
 def report(mode):
