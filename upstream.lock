@@ -8,7 +8,7 @@
 STALWART_REPO="https://github.com/stalwartlabs/stalwart.git"
 STALWART_TAG="v0.16.27"
 STALWART_COMMIT="aa47d8ef7bfba7200d3293198ac2592747b20e73"
-RELEASE="v0.16.27-kempu.4"
+RELEASE="v0.16.27-kempu.5"
 
 # What the search index holds. Bump it whenever a patch (or an upstream update) changes what is
 # written to the index, and never otherwise: it is baked into the image as the label
@@ -34,6 +34,8 @@ RELEASE="v0.16.27-kempu.4"
 # of each in Sent through the ordinary ingest, which indexes it as it indexes any message.
 # Still "1" with 0026: it changes what a scheduling message carries and when one is sent, not
 # how anything is indexed; an event a scheduling message delivers is indexed as any event is.
+# Still "1" with 0027: it changes a logo, page artwork, PRODID text, a footer and protocol
+# greetings, none of which is indexed.
 SEARCH_INDEX_FORMAT="1"
 
 # Upstream's own image of that release, which the harness measures as the stock baseline.

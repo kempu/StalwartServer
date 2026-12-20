@@ -17,6 +17,9 @@ an attendee's reply. Three claims about that are measured here, never read from 
      most mail programs do not read. The invitation and every update carry a plain-text
      DESCRIPTION too, and an edit of the notes alone sends the guests an update. Upstream sends
      the STYLED-DESCRIPTION only, and nothing at all for a notes-only edit.
+  4. What the message is branded with (patch 0027): its inline logo is the Work Suite wordmark,
+     byte for byte the `resources/brand/logo.png` the patch adds, and its calendar object's
+     PRODID names Work Suite. Upstream embeds its own logo and names itself in PRODID.
 
 The organizer and the attendee are two accounts on the harness domain, so the invitation is
 delivered and auto-added to the attendee's calendar like any local invitation. Run through
@@ -25,6 +28,7 @@ delivered and auto-added to the attendee's calendar like any local invitation. R
 Standard library only, and every name and address in it is invented.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -44,6 +48,9 @@ NOTES_TITLE = "Design review notesmarker"
 NOTES_BEFORE = "<p>Agenda</p>"
 NOTES_AFTER = "<p>Agenda</p><p>Bring the <b>figures</b> &amp; slides</p>"
 NOTES_TEXT = "Bring the figures & slides"
+# sha256 of the logo patch 0027 adds (resources/brand/logo.png). Redraw the logo, update this.
+LOGO_SHA256 = "652244931bdbc37301b711a6949b1ae4b7913bc0594b8fdd12498fa2d8b57372"
+PRODID = "-//Kempu//Work Suite//EN"
 # How long a stock run waits to be sure nothing arrives. A patched run stops as soon as it does.
 QUIET = 25
 
@@ -91,7 +98,8 @@ def messages(who, acc, box):
         return []
     return p.call(MAIL, ["Email/get", {
         "accountId": acc, "ids": ids,
-        "properties": ["from", "to", "subject", "keywords", "htmlBody", "attachments", "bodyValues"],
+        "properties": ["from", "to", "subject", "keywords", "htmlBody", "attachments", "bodyValues",
+                       "bodyStructure"],
         "fetchHTMLBodyValues": True,
     }, "g"], auth=auth(who))["g"]["list"]
 
@@ -106,10 +114,28 @@ def calendar_object(who, acc, msg):
                  if (a.get("type") or "").startswith(("text/calendar", "application/ics"))), None)
     if part is None:
         return None
-    req = urllib.request.Request(f"{p.BASE}/jmap/download/{acc}/{part['blobId']}/invite.ics",
+    raw = download(who, acc, part["blobId"], "invite.ics")
+    return raw.decode("utf-8", "replace").replace("\r\n ", "").replace("\r\n\t", "")
+
+
+def download(who, acc, blob_id, name):
+    req = urllib.request.Request(f"{p.BASE}/jmap/download/{acc}/{blob_id}/{name}",
                                  headers={"Authorization": auth(who)})
     with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read().decode("utf-8", "replace").replace("\r\n ", "").replace("\r\n\t", "")
+        return r.read()
+
+
+def inline_images(part):
+    """Every image part of a message's body structure, depth first."""
+    found = [part] if (part.get("type") or "").startswith("image/") else []
+    for sub in part.get("subParts") or []:
+        found += inline_images(sub)
+    return found
+
+
+def prodid(ics):
+    found = re.search(r"^PRODID:(.*)$", ics or "", re.MULTILINE)
+    return found.group(1).strip() if found else None
 
 
 def descriptions(ics):
@@ -172,6 +198,16 @@ def main(mode):
         return report(mode)
     links = rsvp_links(html(invite))
     print(f"      the attendee's copy carries {len(links)} RSVP link(s)")
+
+    # 4. What the invitation is branded with.
+    images = inline_images(invite.get("bodyStructure") or {})
+    digests = [hashlib.sha256(download("attendee", att, i["blobId"], "logo")).hexdigest() for i in images]
+    found_prodid = prodid(calendar_object("attendee", att, invite))
+    if patched:
+        expect(digests == [LOGO_SHA256], f"the invitation's one inline image is the Work Suite logo (found {digests})")
+        expect(found_prodid == PRODID, f"its calendar object's PRODID is {PRODID} (found {found_prodid})")
+    else:
+        print(f"      stock: inline image(s) {digests}, PRODID {found_prodid}")
 
     # 1. The organizer's Sent.
     sent = wait("the organizer's Sent copy", lambda: messages("organizer", org, org_sent),
