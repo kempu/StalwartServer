@@ -382,10 +382,13 @@ def meeting_link(patched, org, att, att_inbox, cal):
         expect(not any(LINK in line for line in lines), f"stock: no DESCRIPTION carries the link: {lines}")
         return
 
+    # Matched by title here rather than with a title filter, which asks the search index: what
+    # is measured is the event the invitation delivered, not how soon the index has caught up.
     def att_event():
-        ids = p.call(CAL, ["CalendarEvent/query", {"accountId": att, "filter": {"title": "Supplier call"}}, "q"],
-                     auth=auth("attendee"))["q"]["ids"]
-        return ids[0] if ids else None
+        ids = p.call(CAL, ["CalendarEvent/query", {"accountId": att}, "q"], auth=auth("attendee"))["q"]["ids"]
+        evs = p.call(CAL, ["CalendarEvent/get", {"accountId": att, "ids": ids, "properties": ["title"]}, "g"],
+                     auth=auth("attendee"))["g"]["list"] if ids else []
+        return next((e["id"] for e in evs if e.get("title") == LINK_TITLE), None)
     event_id = None
     deadline = time.time() + 60
     while time.time() < deadline and not (event_id := att_event()):
