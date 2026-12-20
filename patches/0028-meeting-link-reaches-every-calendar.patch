@@ -1,0 +1,287 @@
+From c538bd500bbf8e7bb6496221102f8bcdfcd8132c Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:07:34 +0200
+Subject: [PATCH 28/28] groupware: the meeting link reaches guests whose
+ calendar reads no CONFERENCE
+
+A JMAP client keeps an event's video-call link in virtualLocations,
+which is written as an RFC 7986 CONFERENCE. Scheduling messages then
+carried the link as that CONFERENCE alone, and Google Calendar,
+Outlook and Apple Calendar read none: a guest on one of them got the
+invitation, its email listed the link, and the event it put in their
+calendar had no link. The CONFERENCE also lacked the VALUE=URI that
+RFC 7986 requires of it.
+
+Each component the organizer exports (the full request, a partial
+update, and the invitation an attendee forwards to a guest they add)
+now also carries every meeting link as a line of its DESCRIPTION,
+which every calendar shows: "<label>: <uri>", or the URI alone.
+
+- Notes that are only a STYLED-DESCRIPTION (patch 0026) are written as
+  their plain text, a blank line, then the links, and that DESCRIPTION
+  stays marked DERIVED=TRUE. A client that reads the styled notes and
+  the CONFERENCE, this server's JMAP view among them, ignores a derived
+  DESCRIPTION, so an attendee on this server does not get the link a
+  second time in their notes.
+- With no notes at all, the DESCRIPTION is the links alone, DERIVED.
+- A DESCRIPTION of the organizer's own gets the links appended,
+  unmarked, since it is the only notes the event has.
+- A link the notes already hold is not added again.
+- Every CONFERENCE gets VALUE=URI.
+
+The link goes into the DESCRIPTION and not into LOCATION. A derived
+LOCATION is not skipped when the message is read back as JSCalendar,
+so it would turn up as the room on the copy of every attendee on this
+server.
+
+Only the message changes. The stored event is never changed, the
+email body still lists the link on its own line rather than as notes,
+and a cancellation carries no link. Adding or changing a link was
+already a change that sends the guests an update; a test now pins it.
+
+Tests: cargo test -p groupware --lib -- scheduling::organizer scheduling::attendee
+---
+ crates/groupware/src/scheduling/itip.rs      |  96 ++++++++++++++++-
+ crates/groupware/src/scheduling/organizer.rs | 108 +++++++++++++++++++
+ 2 files changed, 202 insertions(+), 2 deletions(-)
+
+diff --git a/crates/groupware/src/scheduling/itip.rs b/crates/groupware/src/scheduling/itip.rs
+index 7e9d312..94d0d88 100644
+--- a/crates/groupware/src/scheduling/itip.rs
++++ b/crates/groupware/src/scheduling/itip.rs
+@@ -11,7 +11,7 @@ use calcard::{
+         ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarEntry, ICalendarMethod,
+         ICalendarParameter, ICalendarParameterName, ICalendarParameterValue,
+         ICalendarParticipationStatus, ICalendarProperty, ICalendarScheduleAgentValue,
+-        ICalendarValue,
++        ICalendarValue, ICalendarValueType, Uri,
+     },
+ };
+ use common::PROD_ID;
+@@ -340,13 +340,105 @@ pub(crate) fn itip_export_component(
+             });
+         }
+         ItipExportAs::Organizer(_) => {
+-            comp.entries.extend(itip_derived_description(component));
++            itip_add_conference_for_every_client(&mut comp, component);
+         }
+     }
+ 
+     comp
+ }
+ 
++/// Makes the meeting link of an exported organizer component reach every guest's calendar.
++///
++/// A JMAP client keeps the link in `virtualLocations`, written as an RFC 7986 CONFERENCE, and
++/// Google Calendar, Outlook and Apple Calendar read none: a guest on one of them got the
++/// invitation, and an event without the link. So the message also carries each link as a
++/// line of the DESCRIPTION, which every calendar shows. Notes that are only a
++/// STYLED-DESCRIPTION are written there as their plain text (see `itip_derived_description`)
++/// followed by the links, and that DESCRIPTION is marked DERIVED, so a client that reads the
++/// styled notes and the CONFERENCE (this server's JMAP view among them) does not show the link
++/// twice. A DESCRIPTION of the organizer's own gets the links appended, unmarked: it is the
++/// only notes the event has. A link the notes already hold is not added again.
++///
++/// Each CONFERENCE also gets the `VALUE=URI` RFC 7986 requires of it. Built for the message
++/// only; the stored event is never changed.
++fn itip_add_conference_for_every_client(
++    comp: &mut ICalendarComponent,
++    component: &ICalendarComponent,
++) {
++    let mut links = Vec::new();
++    for entry in comp
++        .entries
++        .iter_mut()
++        .filter(|entry| entry.name == ICalendarProperty::Conference)
++    {
++        if entry.parameter(&ICalendarParameterName::Value).is_none() {
++            entry.add_param(ICalendarParameter::value(ICalendarValueType::Uri));
++        }
++        if let Some(link) = itip_conference_link(entry) {
++            links.push(link);
++        }
++    }
++
++    if let Some(ICalendarValue::Text(own)) = comp
++        .entries
++        .iter_mut()
++        .find(|entry| entry.name == ICalendarProperty::Description && !entry.is_derived())
++        .and_then(|entry| entry.values.first_mut())
++    {
++        *own = itip_notes_with_links(own, &links);
++        return;
++    }
++
++    let notes = itip_styled_description_text(component).unwrap_or_default();
++    let text = itip_notes_with_links(&notes, &links);
++    if !text.is_empty() {
++        comp.entries.push(ICalendarEntry {
++            name: ICalendarProperty::Description,
++            params: vec![ICalendarParameter::derived(true)],
++            values: vec![ICalendarValue::Text(text)],
++        });
++    }
++}
++
++/// A CONFERENCE as the line a guest reads: `<label>: <uri>`, or the URI alone without a label.
++/// Its URI and the line itself are kept apart so the notes can be checked for the URI.
++fn itip_conference_link(entry: &ICalendarEntry) -> Option<(String, String)> {
++    let uri = match entry.values.first()? {
++        ICalendarValue::Uri(Uri::Location(uri)) | ICalendarValue::Text(uri) => uri.trim(),
++        _ => return None,
++    };
++    if uri.is_empty() {
++        return None;
++    }
++    let line = match entry
++        .parameter(&ICalendarParameterName::Label)
++        .and_then(|label| label.as_text())
++        .map(str::trim)
++        .filter(|label| !label.is_empty())
++    {
++        Some(label) => format!("{label}: {uri}"),
++        None => uri.to_string(),
++    };
++    Some((uri.to_string(), line))
++}
++
++/// `notes`, then a blank line and each link the notes do not already hold, one per line.
++fn itip_notes_with_links(notes: &str, links: &[(String, String)]) -> String {
++    let mut text = notes.trim_end().to_string();
++    let mut added = false;
++    for (uri, line) in links {
++        if text.contains(uri.as_str()) {
++            continue;
++        }
++        if !text.is_empty() {
++            text.push_str(if added { "\n" } else { "\n\n" });
++        }
++        text.push_str(line);
++        added = true;
++    }
++    text
++}
++
+ /// The notes of a component whose only description is a STYLED-DESCRIPTION, as plain text.
+ ///
+ /// A JMAP client that writes `descriptionContentType: "text/html"` stores the notes as an
+diff --git a/crates/groupware/src/scheduling/organizer.rs b/crates/groupware/src/scheduling/organizer.rs
+index 7d06c62..340bf9b 100644
+--- a/crates/groupware/src/scheduling/organizer.rs
++++ b/crates/groupware/src/scheduling/organizer.rs
+@@ -569,4 +569,112 @@ mod tests {
+             vec![("Agenda\nBring the figures & slides".to_string(), true)]
+         );
+     }
++
++    const MEET: &str = "CONFERENCE;LABEL=\"Video call\":https://meet.example.net/abc-defg-hij";
++    const MEET_LINE: &str = "Video call: https://meet.example.net/abc-defg-hij";
++
++    #[test]
++    fn the_meeting_link_reaches_calendars_that_read_no_conference() {
++        let mut stored = event(&[MEET]);
++        let message = only(itip_create(&mut stored, &accounts()).expect("invite"));
++        assert_eq!(
++            descriptions(&message.message),
++            vec![(MEET_LINE.to_string(), true)]
++        );
++        let ics = message.message.to_string().replace("\r\n ", "");
++        assert!(
++            ics.contains(
++                "CONFERENCE;LABEL=\"Video call\";VALUE=URI:https://meet.example.net/abc-defg-hij"
++            ),
++            "the CONFERENCE is kept, with the VALUE=URI RFC 7986 requires: {ics}"
++        );
++
++        let ItipSummary::Invite(fields) = &message.summary else {
++            panic!("an invitation summary: {:?}", message.summary);
++        };
++        assert!(
++            described(fields).is_empty(),
++            "the email lists the link on its own line, not again as notes"
++        );
++
++        assert!(
++            descriptions(&stored).is_empty(),
++            "the stored event is not changed"
++        );
++        assert!(!stored.to_string().contains("VALUE=URI"));
++    }
++
++    #[test]
++    fn the_meeting_link_follows_the_notes() {
++        let html =
++            only(itip_create(&mut event(&[HTML_AGENDA, MEET]), &accounts()).expect("invite"));
++        assert_eq!(
++            descriptions(&html.message),
++            vec![(format!("Agenda\n\n{MEET_LINE}"), true)]
++        );
++        let ItipSummary::Invite(fields) = &html.summary else {
++            panic!("an invitation summary: {:?}", html.summary);
++        };
++        assert_eq!(described(fields), vec!["Agenda"]);
++
++        let own = only(
++            itip_create(
++                &mut event(&["DESCRIPTION:Written by hand", MEET]),
++                &accounts(),
++            )
++            .expect("invite"),
++        );
++        assert_eq!(
++            descriptions(&own.message),
++            vec![(format!("Written by hand\n\n{MEET_LINE}"), false)]
++        );
++
++        let two = only(
++            itip_create(&mut event(&[MEET, "CONFERENCE:tel:+15550100"]), &accounts())
++                .expect("invite"),
++        );
++        assert_eq!(
++            descriptions(&two.message),
++            vec![(format!("{MEET_LINE}\ntel:+15550100"), true)]
++        );
++    }
++
++    #[test]
++    fn a_link_the_notes_already_hold_is_not_added_again() {
++        let message = only(
++            itip_create(
++                &mut event(&[
++                    "DESCRIPTION:Join at https://meet.example.net/abc-defg-hij",
++                    MEET,
++                ]),
++                &accounts(),
++            )
++            .expect("invite"),
++        );
++        assert_eq!(
++            descriptions(&message.message),
++            vec![(
++                "Join at https://meet.example.net/abc-defg-hij".to_string(),
++                false
++            )]
++        );
++    }
++
++    #[test]
++    fn adding_a_link_to_a_meeting_sends_the_guest_an_update_with_it() {
++        let message = only(
++            itip_update(
++                &mut event(&[HTML_AGENDA, MEET]),
++                &event(&[HTML_AGENDA]),
++                &accounts(),
++            )
++            .expect("a new link is a change"),
++        );
++        assert_eq!(message.to, vec!["kim@example.org".to_string()]);
++        assert!(message.message.to_string().contains("METHOD:REQUEST"));
++        assert_eq!(
++            descriptions(&message.message),
++            vec![(format!("Agenda\n\n{MEET_LINE}"), true)]
++        );
++    }
+ }
+-- 
+2.52.0
+

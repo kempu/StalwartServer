@@ -2,7 +2,7 @@
 """The scheduling probe: what the server does with the mail a calendar change sends.
 
 The server writes and queues every scheduling message itself (iMIP): the organizer's invitation,
-an attendee's reply. Three claims about that are measured here, never read from source:
+an attendee's reply. Five claims about that are measured here, never read from source:
 
   1. A copy of each scheduling message is kept, read, in the Sent mailbox of the account it was
      sent from, addressed to the recipients it went to, and without the RSVP links the
@@ -20,6 +20,12 @@ an attendee's reply. Three claims about that are measured here, never read from 
   4. What the message is branded with (patch 0027): its inline logo is the Work Suite wordmark,
      byte for byte the `resources/brand/logo.png` the patch adds, and its calendar object's
      PRODID names Work Suite. Upstream embeds its own logo and names itself in PRODID.
+  5. The meeting link reaches calendars that read no CONFERENCE (patch 0028). A JMAP client
+     keeps the link in `virtualLocations`, which the server writes as an RFC 7986 CONFERENCE,
+     and Google Calendar, Outlook and Apple Calendar read none. The invitation's DESCRIPTION
+     carries the link after the notes, marked DERIVED, and its CONFERENCE has `VALUE=URI`; the
+     attendee's own event keeps the link in `virtualLocations` alone, not again in its notes or
+     its locations. Upstream sends the CONFERENCE alone, without `VALUE=URI`.
 
 The organizer and the attendee are two accounts on the harness domain, so the invitation is
 delivered and auto-added to the attendee's calendar like any local invitation. Run through
@@ -48,6 +54,8 @@ NOTES_TITLE = "Design review notesmarker"
 NOTES_BEFORE = "<p>Agenda</p>"
 NOTES_AFTER = "<p>Agenda</p><p>Bring the <b>figures</b> &amp; slides</p>"
 NOTES_TEXT = "Bring the figures & slides"
+LINK_TITLE = "Supplier call linkmarker"
+LINK = "https://meet.example.net/abc-defg-hij"
 # sha256 of the logo patch 0027 adds (resources/brand/logo.png). Redraw the logo, update this.
 LOGO_SHA256 = "652244931bdbc37301b711a6949b1ae4b7913bc0594b8fdd12498fa2d8b57372"
 PRODID = "-//Kempu//Work Suite//EN"
@@ -266,6 +274,7 @@ def main(mode):
         expect(not sent, f"stock keeps no copy in the attendee's Sent (holds {len(sent)})")
 
     notes(patched, org, att, att_inbox, cal)
+    meeting_link(patched, org, att, att_inbox, cal)
     return report(mode)
 
 
@@ -338,6 +347,59 @@ def notes(patched, org, att, att_inbox, cal):
             auth=auth("attendee"))["g"]["list"][0], lambda ev: "figures" in (ev.get("description") or ""), True)
         expect("figures" in (ev.get("description") or "") and ev.get("descriptionContentType") == "text/html",
                f"  the attendee's event holds the new HTML notes: {ev}")
+
+
+def meeting_link(patched, org, att, att_inbox, cal):
+    """5. The organizer invites the attendee to a meeting with a video link and HTML notes."""
+    p.call(CAL, ["CalendarEvent/set", {"accountId": org, "sendSchedulingMessages": True, "create": {"v": {
+        "@type": "Event", "calendarIds": {cal: True}, "title": LINK_TITLE,
+        "description": NOTES_BEFORE, "descriptionContentType": "text/html",
+        "virtualLocations": {"v1": {"@type": "VirtualLocation", "name": "Video call", "uri": LINK}},
+        "start": "2027-03-03T10:00:00", "duration": "PT1H", "timeZone": "Europe/Berlin",
+        "organizerCalendarAddress": f"mailto:{addr('organizer')}",
+        "participants": {
+            "me": participant(addr("organizer"), {"owner": True, "attendee": True}, "accepted", False),
+            "p0": participant(addr("attendee"), {"attendee": True}, "needs-action", True),
+        },
+    }}}, "s"], auth=auth("organizer"))
+
+    def received():
+        return [m for m in messages("attendee", att, att_inbox) if LINK_TITLE in (m.get("subject") or "")]
+    got = wait("the invitation with a meeting link", received, lambda got: len(got) >= 1, True)
+    expect(len(got) == 1, f"the attendee receives the invitation with a meeting link ({len(got)})")
+    if not got:
+        return
+    ics = calendar_object("attendee", att, got[0]) or ""
+    lines = descriptions(ics)
+    conference = re.findall(r"^CONFERENCE[;:].*$", ics, re.MULTILINE)
+    expect(len(conference) == 1 and LINK in conference[0], f"  its calendar object keeps the CONFERENCE: {conference}")
+    if patched:
+        expect(len(lines) == 1 and "DERIVED=TRUE" in lines[0] and "Agenda" in lines[0]
+               and f"Video call: {LINK}" in lines[0],
+               f"  its DESCRIPTION carries the notes, then the link, marked DERIVED: {lines}")
+        expect(conference and "VALUE=URI" in conference[0], f"  its CONFERENCE has VALUE=URI: {conference}")
+    else:
+        expect(not any(LINK in line for line in lines), f"stock: no DESCRIPTION carries the link: {lines}")
+        return
+
+    def att_event():
+        ids = p.call(CAL, ["CalendarEvent/query", {"accountId": att, "filter": {"title": "Supplier call"}}, "q"],
+                     auth=auth("attendee"))["q"]["ids"]
+        return ids[0] if ids else None
+    event_id = None
+    deadline = time.time() + 60
+    while time.time() < deadline and not (event_id := att_event()):
+        time.sleep(2)
+    expect(event_id is not None, "the invitation with a meeting link is in the attendee's calendar")
+    if event_id is None:
+        return
+    ev = p.call(CAL, ["CalendarEvent/get", {"accountId": att, "ids": [event_id], "properties": [
+        "description", "descriptionContentType", "virtualLocations", "locations"]}, "g"],
+        auth=auth("attendee"))["g"]["list"][0]
+    links = [v.get("uri") for v in (ev.get("virtualLocations") or {}).values()]
+    expect(links == [LINK], f"  the attendee's event holds the link as its video link: {links}")
+    expect(LINK not in (ev.get("description") or ""), f"  and not again in its notes: {ev.get('description')!r}")
+    expect(not ev.get("locations"), f"  nor in its locations: {ev.get('locations')}")
 
 
 def report(mode):
