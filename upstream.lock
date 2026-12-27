@@ -62,7 +62,7 @@ MAIL_PARSER_COMMIT="918cc0c891f5e2a0009ccab4e935e91f68c673be"
 # change TLS. 0061 caps the words of an incoming report's own search keys, which are registry
 # rows the server writes with the report, not the message index.
 # Still "1" with 0065: a message the parser takes is parsed as before, and one it does not take is
-# refused and never indexed.
+# refused and never indexed. Nor does 0066 change it, which bounds what is being received.
 SEARCH_INDEX_FORMAT="1"
 
 # Upstream's own image of that release, which the harness measures as the stock baseline.

@@ -1,0 +1,1141 @@
+From 30ef8889cd54de90915b65f55e18a438dde38e3d Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:53:13 +0200
+Subject: [PATCH 66/66] smtp, imap, http: what is unfinished has a memory bound
+
+Whatever someone has sent of a message, an IMAP or ManageSieve request or an
+HTTP body was kept until it was complete, each up to its own limit, and nothing
+limited them together. None of it needs a sign-in. With 1.25 GB of memory,
+eleven messages of 99 MB that never end stopped the server, or fourteen IMAP or
+ManageSieve logins with a literal of 40 MB, or some 700 requests with a body to
+any address under /api/.
+
+SMTP: a message from a sender that is not signed in now reserves memory as it
+grows, from its first recipient on, whether it comes by DATA or BDAT. The first
+256 KB come from 128 MB for the starts of all messages. What is beyond comes
+from the 512 MB that large messages share while they are checked, of which
+unfinished ones take 256 MB at most. Checks of a small message have 96 MB of
+their own and wait for up to 30 seconds. So neither ordinary mail nor a large
+message that has arrived depends on what others leave unfinished, short of 512
+connections with 256 KB each. A message that gets no room is answered with 452,
+at its end as the protocol wants it, and what was received of it is freed at
+once. All of it is returned when the message ends in any way.
+
+A slow message could still hold its memory for the 15 minutes a session may
+last. Once somebody was refused for lack of memory, a message that has been
+arriving for more than a minute is ended with 421.
+
+Delivery to a mailbox reads, decodes and indexes the message again, up to five
+copies of it. Twenty messages of 40 MB that were due at the same moment, as after
+a restart with mail in the queue, ended the server. A large message now waits for
+its part of the 512 MB there.
+
+BDAT: after a chunk that was refused, for its size as well, the transaction is
+over and the sender has to start with MAIL. Before, the chunks after it were
+queued as if they were the whole message.
+
+IMAP and ManageSieve take 32 KB for a request before sign-in, and the
+configured size after it. The two addresses under /api/ that need no sign-in
+take 32 KB, after their rate limit; the others no longer read a body at all.
+An HTTP connection holds 64 KB of header fields at most, instead of 400 KB.
+
+Connections: one costs about 45 KB before anything is sent, and only each
+listener had a limit, of 8192 by default. All SMTP listeners together now
+take 2048, and all others 3072, of which IMAP, POP3 and ManageSieve connections
+give their place back at sign-in.
+
+A signed-in user can still send large requests, as the settings allow.
+---
+ crates/common/src/network/limiter.rs      |  33 ++-
+ crates/common/src/network/listen.rs       |   7 +-
+ crates/common/src/network/memory.rs       | 340 ++++++++++++++++++++++
+ crates/common/src/network/mod.rs          |   1 +
+ crates/email/src/message/delivery.rs      |   2 +
+ crates/http/src/api/mod.rs                |  19 +-
+ crates/http/src/request.rs                |   5 +
+ crates/imap-proto/src/receiver.rs         |   2 +
+ crates/imap/src/core/session.rs           |   6 +-
+ crates/imap/src/op/authenticate.rs        |   6 +-
+ crates/managesieve/src/core/session.rs    |   6 +-
+ crates/managesieve/src/op/authenticate.rs |   6 +-
+ crates/pop3/src/op/authenticate.rs        |   1 +
+ crates/smtp/src/core/mod.rs               |   8 +-
+ crates/smtp/src/inbound/data.rs           |  27 +-
+ crates/smtp/src/inbound/memory.rs         |  64 +---
+ crates/smtp/src/inbound/rcpt.rs           |   8 +
+ crates/smtp/src/inbound/session.rs        |  40 ++-
+ crates/smtp/src/inbound/spawn.rs          |  31 +-
+ 19 files changed, 512 insertions(+), 100 deletions(-)
+ create mode 100644 crates/common/src/network/memory.rs
+
+diff --git a/crates/common/src/network/limiter.rs b/crates/common/src/network/limiter.rs
+index 8c5025a..ce1fe96 100644
+--- a/crates/common/src/network/limiter.rs
++++ b/crates/common/src/network/limiter.rs
+@@ -23,11 +23,14 @@ pub struct ConcurrencyLimiterInner {
+     concurrent: AtomicU64,
+ }
+ 
+-pub struct InFlight(Arc<ConcurrencyLimiterInner>);
++pub struct InFlight {
++    limiter: Arc<ConcurrencyLimiterInner>,
++    signed_out: Option<Box<InFlight>>,
++}
+ 
+ impl Drop for InFlight {
+     fn drop(&mut self) {
+-        self.0.concurrent.fetch_sub(1, Ordering::Relaxed);
++        self.limiter.concurrent.fetch_sub(1, Ordering::Relaxed);
+     }
+ }
+ 
+@@ -43,7 +46,7 @@ impl ConcurrencyLimiter {
+         if self.0.concurrent.load(Ordering::Relaxed) < self.0.max_concurrent {
+             // Return in-flight request
+             self.0.concurrent.fetch_add(1, Ordering::Relaxed);
+-            LimiterResult::Allowed(InFlight(self.0.clone()))
++            LimiterResult::Allowed(InFlight::new(self.0.clone()))
+         } else {
+             LimiterResult::Forbidden
+         }
+@@ -63,8 +66,26 @@ impl ConcurrencyLimiter {
+ }
+ 
+ impl InFlight {
++    fn new(limiter: Arc<ConcurrencyLimiterInner>) -> Self {
++        InFlight {
++            limiter,
++            signed_out: None,
++        }
++    }
++
++    /// Also holds a place among the connections that are not signed in.
++    pub(super) fn with_signed_out(mut self, place: InFlight) -> Self {
++        self.signed_out = Some(Box::new(place));
++        self
++    }
++
++    /// Gives up that place, once it is known whose connection it is.
++    pub fn signed_in(&mut self) {
++        self.signed_out = None;
++    }
++
+     pub fn num_concurrent(&self) -> u64 {
+-        self.0.concurrent.load(Ordering::Relaxed)
++        self.limiter.concurrent.load(Ordering::Relaxed)
+     }
+ }
+ 
+@@ -79,7 +100,9 @@ impl From<LimiterResult> for Option<InFlight> {
+         match result {
+             LimiterResult::Allowed(in_flight) => Some(in_flight),
+             LimiterResult::Forbidden => None,
+-            LimiterResult::Disabled => Some(InFlight(Arc::new(ConcurrencyLimiterInner::default()))),
++            LimiterResult::Disabled => {
++                Some(InFlight::new(Arc::new(ConcurrencyLimiterInner::default())))
++            }
+         }
+     }
+ }
+diff --git a/crates/common/src/network/listen.rs b/crates/common/src/network/listen.rs
+index c790838..642d76d 100644
+--- a/crates/common/src/network/listen.rs
++++ b/crates/common/src/network/listen.rs
+@@ -7,6 +7,7 @@
+ use super::{
+     ServerInstance, SessionData, SessionManager, SessionStream, TcpAcceptor,
+     limiter::{ConcurrencyLimiter, LimiterResult},
++    memory,
+ };
+ use crate::{
+     BuildServer, Inner, Server,
+@@ -267,11 +268,13 @@ impl BuildSession for Arc<ServerInstance> {
+                 RemotePort = remote_port,
+             );
+             None
+-        } else if let LimiterResult::Allowed(in_flight) = self.limiter.is_allowed() {
++        } else if let LimiterResult::Allowed(in_flight) = self.limiter.is_allowed()
++            && let LimiterResult::Allowed(place) = memory::connection(self.protocol)
++        {
+             // Enforce concurrency
+             SessionData {
+                 stream,
+-                in_flight,
++                in_flight: in_flight.with_signed_out(place),
+                 local_ip: local_addr.ip(),
+                 local_port: local_addr.port(),
+                 session_id: 0,
+diff --git a/crates/common/src/network/memory.rs b/crates/common/src/network/memory.rs
+new file mode 100644
+index 0000000..b4c93c2
+--- /dev/null
++++ b/crates/common/src/network/memory.rs
+@@ -0,0 +1,340 @@
++/*
++ * SPDX-License-Identifier: AGPL-3.0-only
++ */
++
++//! What anyone on the internet can make the server hold in memory, before it is known who they
++//! are: connections, messages that are being received, and messages that are being checked.
++
++use super::limiter::{ConcurrencyLimiter, LimiterResult};
++use crate::config::server::ServerProtocol;
++use std::{
++    sync::{LazyLock, Mutex},
++    time::{Duration, Instant},
++};
++use tokio::sync::{Semaphore, SemaphorePermit};
++
++const KB: usize = 1024;
++const MB: usize = 1024 * KB;
++
++/// Connections of all mail server listeners, and of all other listeners before sign-in. One
++/// costs about 45 KB, with nothing sent on it.
++const MAX_SMTP_CONNECTIONS: u64 = 2048;
++const MAX_OTHER_CONNECTIONS: u64 = 3072;
++
++/// Large messages: what is received of them, their checks and their delivery together.
++const LARGE: usize = 512 * MB;
++/// What unfinished messages may take of that, so that a finished one can still be checked.
++const UNFINISHED: usize = 256 * MB;
++/// The start of every message that is being received, and the checks of small messages. Large
++/// messages cannot use these up, so ordinary mail does not wait for them.
++const STARTS: usize = 128 * MB;
++const SMALL: usize = 96 * MB;
++
++/// A message counts as large beyond this, while it is received and while it is checked.
++const MAX_START: usize = 256 * KB;
++const MAX_SMALL: usize = 4 * MB;
++
++/// How long an unfinished message keeps its memory once others are refused for lack of it.
++const MAX_UNFINISHED_AGE: Duration = Duration::from_secs(60);
++/// How long a small message waits for its checks.
++const MAX_WAIT: Duration = Duration::from_secs(30);
++
++struct Memory {
++    large: Pool,
++    unfinished: Pool,
++    starts: Pool,
++    small: Pool,
++}
++
++static MEMORY: Memory = Memory::new();
++
++impl Memory {
++    const fn new() -> Self {
++        Memory {
++            large: Pool::new(LARGE),
++            unfinished: Pool::new(UNFINISHED),
++            starts: Pool::new(STARTS),
++            small: Pool::new(SMALL),
++        }
++    }
++}
++
++struct Pool {
++    free: Semaphore,
++    size: usize,
++    refused_at: Mutex<Option<Instant>>,
++}
++
++/// A part of a pool, returned to it when dropped.
++pub struct Share {
++    permit: SemaphorePermit<'static>,
++    size: usize,
++}
++
++impl Pool {
++    const fn new(size: usize) -> Self {
++        Pool {
++            free: Semaphore::const_new(size / KB),
++            size,
++            refused_at: Mutex::new(None),
++        }
++    }
++
++    /// Makes `share` at least `size`, in whole steps, or leaves it as it is.
++    fn grow(&'static self, share: &mut Option<Share>, size: usize, step: usize) -> bool {
++        let held = share.as_ref().map_or(0, |share| share.size);
++        if held >= size {
++            return true;
++        }
++        let missing = size.next_multiple_of(step).min(self.size) - held;
++        let Ok(permit) = self.free.try_acquire_many((missing / KB) as u32) else {
++            *self.refused_at.lock().unwrap() = Some(Instant::now());
++            return false;
++        };
++        if let Some(share) = share {
++            share.permit.merge(permit);
++            share.size += missing;
++        } else {
++            *share = Some(Share {
++                permit,
++                size: missing,
++            });
++        }
++        true
++    }
++
++    /// Takes a share as soon as there is room for it.
++    async fn wait(&'static self, size: usize) -> Option<Share> {
++        let mut share = None;
++        if !self.grow(&mut share, size.min(self.size), KB) {
++            let size = size.next_multiple_of(KB).min(self.size);
++            let permit = self.free.acquire_many((size / KB) as u32).await.ok()?;
++            share = Some(Share { permit, size });
++        }
++        share
++    }
++
++    /// Whether someone was refused lately.
++    fn is_short(&self) -> bool {
++        self.refused_at
++            .lock()
++            .unwrap()
++            .is_some_and(|at| at.elapsed() < MAX_UNFINISHED_AGE)
++    }
++}
++
++/// What an SMTP session of a sender that is not signed in holds for its current message, while
++/// it is received and then checked. It is returned when this is dropped.
++#[derive(Default)]
++pub struct MessageMemory {
++    start: Option<Share>,
++    unfinished: Option<Share>,
++    large: Option<Share>,
++    small: Option<Share>,
++    since: Option<Instant>,
++}
++
++impl MessageMemory {
++    /// Reserves what is received so far. When it returns `false`, the sender has to try again
++    /// later.
++    pub fn receive(&mut self, size: usize) -> bool {
++        self.receive_from(&MEMORY, size)
++    }
++
++    fn receive_from(&mut self, memory: &'static Memory, size: usize) -> bool {
++        self.since.get_or_insert_with(Instant::now);
++        let large = size.saturating_sub(MAX_START);
++        memory
++            .starts
++            .grow(&mut self.start, size.min(MAX_START), 16 * KB)
++            && memory.unfinished.grow(&mut self.unfinished, large, MB)
++            && memory.large.grow(&mut self.large, large, MB)
++    }
++
++    /// Reserves what checking the received message needs. A small message waits for it, a large
++    /// one is refused. One that needs more than there is gets all of it.
++    pub async fn check(&mut self, needed: usize) -> bool {
++        self.check_from(&MEMORY, needed).await
++    }
++
++    async fn check_from(&mut self, memory: &'static Memory, needed: usize) -> bool {
++        if needed < MAX_SMALL {
++            self.small = tokio::time::timeout(MAX_WAIT, memory.small.wait(needed))
++                .await
++                .ok()
++                .flatten();
++            self.small.is_some()
++        } else {
++            self.unfinished = None;
++            memory.large.grow(&mut self.large, needed, KB)
++        }
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.since.is_none()
++    }
++
++    /// Whether the message has been arriving for long, and others are refused meanwhile.
++    pub fn is_overdue(&self) -> bool {
++        self.is_overdue_in(&MEMORY)
++    }
++
++    fn is_overdue_in(&self, memory: &'static Memory) -> bool {
++        self.since
++            .is_some_and(|since| since.elapsed() > MAX_UNFINISHED_AGE)
++            && (memory.starts.is_short()
++                || self.large.is_some()
++                    && (memory.unfinished.is_short() || memory.large.is_short()))
++    }
++}
++
++/// Waits for what delivering a message to local accounts needs, unless that is little: it is
++/// read, decoded, parsed and indexed.
++pub async fn delivery(message_size: usize) -> Option<Share> {
++    let needed = message_size.saturating_mul(5);
++    if needed < MAX_SMALL {
++        None
++    } else {
++        MEMORY.large.wait(needed).await
++    }
++}
++
++/// A place among the connections that anyone can open.
++pub(super) fn connection(protocol: ServerProtocol) -> LimiterResult {
++    static SMTP: LazyLock<ConcurrencyLimiter> =
++        LazyLock::new(|| ConcurrencyLimiter::new(MAX_SMTP_CONNECTIONS));
++    static OTHER: LazyLock<ConcurrencyLimiter> =
++        LazyLock::new(|| ConcurrencyLimiter::new(MAX_OTHER_CONNECTIONS));
++    match protocol {
++        ServerProtocol::Smtp | ServerProtocol::Lmtp => SMTP.is_allowed(),
++        ServerProtocol::Imap
++        | ServerProtocol::Pop3
++        | ServerProtocol::Http
++        | ServerProtocol::ManageSieve => OTHER.is_allowed(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{super::limiter::InFlight, *};
++
++    fn receive(memory: &'static Memory, size: usize) -> Option<MessageMemory> {
++        let mut message = MessageMemory::default();
++        message.receive_from(memory, size).then_some(message)
++    }
++
++    fn free(memory: &'static Memory) -> usize {
++        [
++            &memory.large,
++            &memory.unfinished,
++            &memory.starts,
++            &memory.small,
++        ]
++        .map(|pool| pool.free.available_permits() * KB)
++        .iter()
++        .sum()
++    }
++
++    #[tokio::test]
++    async fn unfinished_messages_share_the_memory() {
++        static MEMORY: Memory = Memory::new();
++        let all = free(&MEMORY);
++
++        // It grows with what is received
++        let mut message = MessageMemory::default();
++        for size in (0..99 * MB).step_by(8 * KB) {
++            assert!(message.receive_from(&MEMORY, size));
++        }
++        let held = MEMORY.large.size / KB - MEMORY.large.free.available_permits();
++        assert!((98 * MB..100 * MB).contains(&(held * KB)));
++
++        // Two messages of the largest size are received at once, not a third
++        let second = receive(&MEMORY, 99 * MB).expect("a second message");
++        assert!(receive(&MEMORY, 99 * MB).is_none());
++
++        // Ordinary mail does not need that memory, and can be checked
++        let mut ordinary = receive(&MEMORY, 200 * KB).expect("an ordinary message");
++        assert!(ordinary.check_from(&MEMORY, MB).await);
++        // Nor does a large message that is finished
++        let mut finished = receive(&MEMORY, 20 * MB).expect("a large message");
++        assert!(finished.check_from(&MEMORY, 160 * MB).await);
++
++        // Everything is returned, also by a message that was refused
++        drop((message, second, ordinary, finished));
++        assert_eq!(free(&MEMORY), all);
++    }
++
++    #[tokio::test]
++    async fn the_largest_message_can_be_checked() {
++        static MEMORY: Memory = Memory::new();
++        let mut message = receive(&MEMORY, 104 * MB).unwrap();
++        assert!(message.check_from(&MEMORY, 600 * MB).await);
++        let mut other = receive(&MEMORY, 200 * KB).unwrap();
++        assert!(!other.check_from(&MEMORY, 5 * MB).await);
++        drop(message);
++        assert!(other.check_from(&MEMORY, 5 * MB).await);
++        // Also one that is larger than all there is
++        drop(other);
++        assert!(receive(&MEMORY, 2 * LARGE).is_some());
++    }
++
++    #[tokio::test]
++    async fn starts_of_messages_are_bounded() {
++        static MEMORY: Memory = Memory::new();
++        let held = std::iter::from_fn(|| receive(&MEMORY, MAX_START - 1))
++            .take(MAX_SMTP_CONNECTIONS as usize)
++            .collect::<Vec<_>>();
++        assert_eq!(held.len(), STARTS / MAX_START);
++    }
++
++    #[tokio::test]
++    async fn a_slow_message_makes_room() {
++        static MEMORY: Memory = Memory::new();
++        let old = Instant::now().checked_sub(2 * MAX_UNFINISHED_AGE);
++
++        let mut slow = receive(&MEMORY, UNFINISHED).unwrap();
++        slow.since = old;
++        let small = MessageMemory {
++            since: old,
++            ..receive(&MEMORY, KB).unwrap()
++        };
++        // Nobody waits for the memory
++        assert!(!slow.is_overdue_in(&MEMORY));
++
++        assert!(receive(&MEMORY, 2 * MB).is_none());
++        assert!(slow.is_overdue_in(&MEMORY));
++        // Dropping a small message would not help, nor has a new one had its time
++        assert!(!small.is_overdue_in(&MEMORY));
++        slow.since = Some(Instant::now());
++        assert!(!slow.is_overdue_in(&MEMORY));
++
++        // The shortage passes
++        slow.since = old;
++        *MEMORY.unfinished.refused_at.lock().unwrap() = old;
++        *MEMORY.large.refused_at.lock().unwrap() = old;
++        assert!(!slow.is_overdue_in(&MEMORY));
++    }
++
++    #[test]
++    fn connections_have_a_limit() {
++        let held = std::iter::from_fn(|| connection(ServerProtocol::Http).into())
++            .take(2 * MAX_OTHER_CONNECTIONS as usize)
++            .collect::<Vec<InFlight>>();
++        assert_eq!(held.len() as u64, MAX_OTHER_CONNECTIONS);
++        assert!(Option::<InFlight>::from(connection(ServerProtocol::Imap)).is_none());
++        // Mail servers have their own
++        let smtp = Option::<InFlight>::from(connection(ServerProtocol::Smtp)).unwrap();
++
++        // Signing in frees the place
++        drop(held);
++        let place = Option::<InFlight>::from(connection(ServerProtocol::Imap)).unwrap();
++        let mut signed_in = smtp.with_signed_out(place);
++        let count = || {
++            let place = Option::<InFlight>::from(connection(ServerProtocol::Imap)).unwrap();
++            place.num_concurrent() - 1
++        };
++        assert_eq!(count(), 1);
++        signed_in.signed_in();
++        assert_eq!(count(), 0);
++    }
++}
+diff --git a/crates/common/src/network/mod.rs b/crates/common/src/network/mod.rs
+index 8c92f68..d79babf 100644
+--- a/crates/common/src/network/mod.rs
++++ b/crates/common/src/network/mod.rs
+@@ -37,6 +37,7 @@ pub mod dkim;
+ pub mod dns;
+ pub mod limiter;
+ pub mod listen;
++pub mod memory;
+ pub mod mta;
+ pub mod security;
+ pub mod stream;
+diff --git a/crates/email/src/message/delivery.rs b/crates/email/src/message/delivery.rs
+index 2b61f1f..f165f2f 100644
+--- a/crates/email/src/message/delivery.rs
++++ b/crates/email/src/message/delivery.rs
+@@ -10,6 +10,7 @@ use common::{
+     Server,
+     auth::BuildAccessToken,
+     ipc::{EmailPush, PushNotification},
++    network::memory,
+ };
+ use mail_parser::MessageParser;
+ use registry::schema::enums::Permission;
+@@ -95,6 +96,7 @@ pub trait MailDelivery: Sync + Send {
+ impl MailDelivery for Server {
+     async fn deliver_message(&self, message: IngestMessage) -> LocalDeliveryResult {
+         // Read message
++        let _memory = memory::delivery(message.message_size as usize).await;
+         let raw_message = match self
+             .core
+             .storage
+diff --git a/crates/http/src/api/mod.rs b/crates/http/src/api/mod.rs
+index 9870bba..de1017a 100644
+--- a/crates/http/src/api/mod.rs
++++ b/crates/http/src/api/mod.rs
+@@ -53,6 +53,9 @@ pub trait ManagementApi: Sync + Send {
+     ) -> impl Future<Output = trc::Result<AccessToken>> + Send;
+ }
+ 
++/// What anyone may send: a name with a password, or the answer to an invitation.
++const MAX_ANONYMOUS_BODY: usize = 32 * 1024;
++
+ impl ManagementApi for Server {
+     #[allow(unused_variables)]
+     async fn handle_api_request(
+@@ -61,12 +64,8 @@ impl ManagementApi for Server {
+         session: &HttpSessionData,
+     ) -> trc::Result<HttpResponse> {
+         let is_post = req.method() == Method::POST;
+-        let body = if is_post {
+-            fetch_body(req, 1024 * 1024, session.session_id).await
+-        } else {
+-            None
+-        };
+-        let path = req.uri().path().split('/').skip(2).collect::<Vec<_>>();
++        let uri = req.uri().clone();
++        let path = uri.path().split('/').skip(2).collect::<Vec<_>>();
+ 
+         match path.first().copied().unwrap_or_default() {
+             "auth" if is_post => {
+@@ -74,7 +73,9 @@ impl ManagementApi for Server {
+                     .await?;
+                 Box::pin(self.handle_login_request(
+                     session,
+-                    body.ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?,
++                    fetch_body(req, MAX_ANONYMOUS_BODY, session.session_id)
++                        .await
++                        .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?,
+                 ))
+                 .await
+             }
+@@ -87,7 +88,9 @@ impl ManagementApi for Server {
+                     .await?;
+ 
+                 let request = serde_json::from_slice::<RsvpRequest>(
+-                    &body.ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?,
++                    &fetch_body(req, MAX_ANONYMOUS_BODY, session.session_id)
++                        .await
++                        .ok_or_else(|| trc::LimitEvent::SizeRequest.into_err())?,
+                 )
+                 .map_err(|err| {
+                     trc::EventType::Resource(trc::ResourceEvent::BadParameters).from_json_error(err)
+diff --git a/crates/http/src/request.rs b/crates/http/src/request.rs
+index 11448dd..8ea7b2c 100644
+--- a/crates/http/src/request.rs
++++ b/crates/http/src/request.rs
+@@ -750,6 +750,10 @@ impl ParseHttp for Server {
+     }
+ }
+ 
++/// A connection that holds this much of a request, and not all header fields, is refused. What it
++/// may hold then is twice that.
++const MAX_HEADER_SIZE: usize = 32 * 1024;
++
+ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionData<T>) {
+     let _in_flight = session.in_flight;
+     let is_tls = session.stream.is_tls();
+@@ -757,6 +761,7 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
+     if let Err(http_err) = http1::Builder::new()
+         .timer(TokioTimer::new())
+         .keep_alive(true)
++        .max_buf_size(MAX_HEADER_SIZE)
+         .serve_connection(
+             TokioIo::new(session.stream),
+             service_fn(|req: hyper::Request<body::Incoming>| {
+diff --git a/crates/imap-proto/src/receiver.rs b/crates/imap-proto/src/receiver.rs
+index 728a253..fa263c2 100644
+--- a/crates/imap-proto/src/receiver.rs
++++ b/crates/imap-proto/src/receiver.rs
+@@ -73,6 +73,8 @@ pub struct Receiver<T: CommandParser> {
+ }
+ 
+ const ARG_MAX_LEN: usize = 8000;
++/// What a request may have before sign-in, where it is a name, a password or a token.
++pub const MAX_SIGNED_OUT_REQUEST_SIZE: usize = 32 * 1024;
+ // What a token costs in memory beyond its bytes: every token counts toward the request size
+ // limit at this size, so a request of many empty or one-byte tokens is bounded like any other.
+ const TOKEN_COST: usize = size_of::<Token>();
+diff --git a/crates/imap/src/core/session.rs b/crates/imap/src/core/session.rs
+index 3ba4948..25c065b 100644
+--- a/crates/imap/src/core/session.rs
++++ b/crates/imap/src/core/session.rs
+@@ -15,7 +15,7 @@ use common::{
+ };
+ use imap_proto::{
+     protocol::{ProtocolVersion, SerializeResponse},
+-    receiver::Receiver,
++    receiver::{MAX_SIGNED_OUT_REQUEST_SIZE, Receiver},
+ };
+ use std::sync::Arc;
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+@@ -146,7 +146,7 @@ impl<T: SessionStream> Session<T> {
+         let (stream_rx, stream_tx) = tokio::io::split(session.stream);
+ 
+         Ok(Session {
+-            receiver: Receiver::with_max_request_size(server.core.imap.max_request_size),
++            receiver: Receiver::with_max_request_size(MAX_SIGNED_OUT_REQUEST_SIZE),
+             version: ProtocolVersion::Rev1,
+             state: State::NotAuthenticated { auth_failures: 0 },
+             is_tls,
+@@ -201,7 +201,7 @@ impl<T: SessionStream> Session<T> {
+         let (stream_rx, stream_tx) =
+             tokio::io::split(self.instance.tls_accept(stream, self.session_id).await?);
+         let stream_tx = Arc::new(tokio::sync::Mutex::new(stream_tx));
+-        let receiver = Receiver::with_max_request_size(self.server.core.imap.max_request_size);
++        let receiver = Receiver::with_max_request_size(self.receiver.max_request_size);
+ 
+         Ok(Session {
+             server: self.server,
+diff --git a/crates/imap/src/op/authenticate.rs b/crates/imap/src/op/authenticate.rs
+index f4f61d1..cd609d4 100644
+--- a/crates/imap/src/op/authenticate.rs
++++ b/crates/imap/src/op/authenticate.rs
+@@ -13,7 +13,7 @@ use directory::Credentials;
+ use imap_proto::{
+     Command, ResponseCode, StatusResponse,
+     protocol::{authenticate::Mechanism, capability::Capability},
+-    receiver::{self, Request},
++    receiver::{self, MAX_SIGNED_OUT_REQUEST_SIZE, Request},
+ };
+ use mail_parser::decoders::base64::base64_decode;
+ use registry::schema::enums::Permission;
+@@ -114,6 +114,9 @@ impl<T: SessionStream> Session<T> {
+                     .map_err(|err| err.id(tag.clone()))?,
+             ),
+         };
++        // Known users may send more and stay connected
++        self.in_flight.signed_in();
++        self.receiver.max_request_size = self.server.core.imap.max_request_size;
+         self.write_bytes(
+             StatusResponse::ok("Authentication successful")
+                 .with_code(ResponseCode::Capability {
+@@ -133,6 +136,7 @@ impl<T: SessionStream> Session<T> {
+ 
+     pub async fn handle_unauthenticate(&mut self, request: Request<Command>) -> trc::Result<()> {
+         self.state = State::NotAuthenticated { auth_failures: 0 };
++        self.receiver.max_request_size = MAX_SIGNED_OUT_REQUEST_SIZE;
+         self.is_condstore = false;
+         self.is_qresync = false;
+         self.is_utf8 = false;
+diff --git a/crates/managesieve/src/core/session.rs b/crates/managesieve/src/core/session.rs
+index 4de2f93..80f9394 100644
+--- a/crates/managesieve/src/core/session.rs
++++ b/crates/managesieve/src/core/session.rs
+@@ -10,7 +10,7 @@ use common::{
+     BuildServer,
+     network::{SessionData, SessionManager, SessionResult, SessionStream},
+ };
+-use imap_proto::receiver::{self, Receiver};
++use imap_proto::receiver::{self, MAX_SIGNED_OUT_REQUEST_SIZE, Receiver};
+ use tokio_rustls::server::TlsStream;
+ 
+ impl SessionManager for ManageSieveSessionManager {
+@@ -23,7 +23,7 @@ impl SessionManager for ManageSieveSessionManager {
+             // Create session
+             let server = self.inner.build_server();
+             let mut session = Session {
+-                receiver: Receiver::with_max_request_size(server.core.imap.max_request_size)
++                receiver: Receiver::with_max_request_size(MAX_SIGNED_OUT_REQUEST_SIZE)
+                     .with_start_state(receiver::State::Command { is_uid: false }),
+                 server,
+                 instance: session.instance,
+@@ -131,7 +131,7 @@ impl<T: SessionStream> Session<T> {
+     }
+ 
+     pub async fn into_tls(self) -> Result<Session<TlsStream<T>>, ()> {
+-        let receiver = Receiver::with_max_request_size(self.server.core.imap.max_request_size)
++        let receiver = Receiver::with_max_request_size(self.receiver.max_request_size)
+             .with_start_state(receiver::State::Command { is_uid: false });
+ 
+         Ok(Session {
+diff --git a/crates/managesieve/src/op/authenticate.rs b/crates/managesieve/src/op/authenticate.rs
+index 3f117cf..ab81432 100644
+--- a/crates/managesieve/src/op/authenticate.rs
++++ b/crates/managesieve/src/op/authenticate.rs
+@@ -12,7 +12,7 @@ use common::{
+ use directory::Credentials;
+ use imap_proto::{
+     protocol::authenticate::Mechanism,
+-    receiver::{self, Request},
++    receiver::{self, MAX_SIGNED_OUT_REQUEST_SIZE, Request},
+ };
+ use mail_parser::decoders::base64::base64_decode;
+ use registry::schema::enums::Permission;
+@@ -108,12 +108,16 @@ impl<T: SessionStream> Session<T> {
+             access_token,
+             in_flight,
+         };
++        // Known users may send more and stay connected
++        self.in_flight.signed_in();
++        self.receiver.max_request_size = self.server.core.imap.max_request_size;
+ 
+         Ok(StatusResponse::ok("Authentication successful").into_bytes())
+     }
+ 
+     pub async fn handle_unauthenticate(&mut self) -> trc::Result<Vec<u8>> {
+         self.state = State::NotAuthenticated { auth_failures: 0 };
++        self.receiver.max_request_size = MAX_SIGNED_OUT_REQUEST_SIZE;
+ 
+         trc::event!(
+             ManageSieve(trc::ManageSieveEvent::Unauthenticate),
+diff --git a/crates/pop3/src/op/authenticate.rs b/crates/pop3/src/op/authenticate.rs
+index cf423e3..7ed429b 100644
+--- a/crates/pop3/src/op/authenticate.rs
++++ b/crates/pop3/src/op/authenticate.rs
+@@ -110,6 +110,7 @@ impl<T: SessionStream> Session<T> {
+             mailbox,
+             access_token,
+         };
++        self.in_flight.signed_in();
+         self.write_ok("Authentication successful").await
+     }
+ }
+diff --git a/crates/smtp/src/core/mod.rs b/crates/smtp/src/core/mod.rs
+index 485b3c3..47dbf0e 100644
+--- a/crates/smtp/src/core/mod.rs
++++ b/crates/smtp/src/core/mod.rs
+@@ -9,7 +9,7 @@ use common::{
+     Inner, Server,
+     auth::AccountInfo,
+     config::smtp::auth::VerifyStrategy,
+-    network::{ServerInstance, asn::AsnGeoLookupResult},
++    network::{ServerInstance, asn::AsnGeoLookupResult, memory::MessageMemory},
+ };
+ use email::message::delivery::ORCPT_ADDR_TYPE;
+ use mail_auth::{IprevOutput, SpfOutput};
+@@ -76,6 +76,8 @@ pub struct SessionData {
+     pub rcpt_errors: usize,
+     pub rcpt_oks: usize,
+     pub message: Vec<u8>,
++    pub chunk_end: usize,
++    pub memory: MessageMemory,
+ 
+     pub authenticated_as: Option<AccountInfo>,
+     pub auth_errors: usize,
+@@ -159,6 +161,8 @@ impl SessionData {
+             rcpt_errors: 0,
+             rcpt_oks: 0,
+             message: Vec::with_capacity(0),
++            chunk_end: 0,
++            memory: MessageMemory::default(),
+             auth_errors: 0,
+             messages_sent: 0,
+             bytes_left: 0,
+@@ -279,6 +283,8 @@ impl SessionData {
+             rcpt_errors: 0,
+             rcpt_oks: 0,
+             message,
++            chunk_end: 0,
++            memory: MessageMemory::default(),
+             authenticated_as: Some(authenticated_as),
+             auth_errors: 0,
+             priority: 0,
+diff --git a/crates/smtp/src/inbound/data.rs b/crates/smtp/src/inbound/data.rs
+index e7f7bc3..1856c98 100644
+--- a/crates/smtp/src/inbound/data.rs
++++ b/crates/smtp/src/inbound/data.rs
+@@ -8,7 +8,8 @@ use super::AuthResult;
+ use crate::{
+     core::{Session, SessionAddress, State},
+     inbound::{
+-        author::invalid_author, dkim::DkimSign, memory::WorkingMemory, milter::Modification,
++        author::invalid_author, dkim::DkimSign, memory::needed, milter::Modification,
++        session::TOO_MANY_LARGE,
+     },
+     queue::{
+         self, Message, MessageSource, MessageWrapper, QueueEnvelope, RCPT_SPAM_MASK,
+@@ -88,22 +89,16 @@ impl<T: SessionStream> Session<T> {
+         };
+ 
+         // Reserve what the checks need
+-        let _memory = if !self.is_authenticated() {
+-            let Some(memory) = WorkingMemory::acquire(&parsed_message) else {
+-                trc::event!(
+-                    Limit(LimitEvent::TooManyRequests),
+-                    SpanId = self.data.session_id,
+-                    Size = raw_message.len(),
+-                    Details = "Too many large messages at the same time",
+-                );
++        if !self.is_authenticated() && !self.data.memory.check(needed(&parsed_message)).await {
++            trc::event!(
++                Limit(LimitEvent::TooManyRequests),
++                SpanId = self.data.session_id,
++                Size = raw_message.len(),
++                Details = "Too many large messages at the same time",
++            );
+ 
+-                return (&b"452 4.3.1 Too many large messages at once, try again later.\r\n"[..])
+-                    .into();
+-            };
+-            Some(memory)
+-        } else {
+-            None
+-        };
++            return TOO_MANY_LARGE.into();
++        }
+ 
+         // Authenticate message
+         let mut auth_message = AuthenticatedMessage::from_parsed(
+diff --git a/crates/smtp/src/inbound/memory.rs b/crates/smtp/src/inbound/memory.rs
+index aec6cb5..519176e 100644
+--- a/crates/smtp/src/inbound/memory.rs
++++ b/crates/smtp/src/inbound/memory.rs
+@@ -3,17 +3,9 @@
+  */
+ 
+ use mail_parser::{Message, PartType};
+-use tokio::sync::{Semaphore, SemaphorePermit};
+ 
+ const MB: usize = 1024 * 1024;
+ 
+-/// What the messages from outside being checked at the same time may use together.
+-const TOTAL_MB: usize = 512;
+-static TOTAL: Semaphore = Semaphore::const_new(TOTAL_MB);
+-
+-/// A message that needs less is not counted, so ordinary mail never waits for large mail.
+-const MIN_COUNTED: usize = 4 * MB;
+-
+ /// A message is read, decoded, given header fields and stored: four copies.
+ const COPIES: usize = 4;
+ /// What the parser and the spam filter make of a byte of header or text, up to the limits
+@@ -21,28 +13,8 @@ const COPIES: usize = 4;
+ const PER_TEXT_BYTE: usize = 64;
+ const MAX_TEXT_COST: usize = 80 * MB;
+ 
+-/// The share of the memory a message is given while it is checked.
+-pub(crate) struct WorkingMemory(#[allow(dead_code)] Option<SemaphorePermit<'static>>);
+-
+-impl WorkingMemory {
+-    /// Returns `None` while other messages use all of it, the sender then has to try again
+-    /// later.
+-    pub(crate) fn acquire(message: &Message<'_>) -> Option<Self> {
+-        Self::acquire_from(&TOTAL, needed(message))
+-    }
+-
+-    fn acquire_from(total: &'static Semaphore, needed: usize) -> Option<Self> {
+-        if needed < MIN_COUNTED {
+-            return Some(Self(None));
+-        }
+-        total
+-            .try_acquire_many(needed.div_ceil(MB).min(TOTAL_MB) as u32)
+-            .ok()
+-            .map(|permit| Self(Some(permit)))
+-    }
+-}
+-
+-fn needed(message: &Message<'_>) -> usize {
++/// What checking a message may use, in bytes.
++pub(super) fn needed(message: &Message<'_>) -> usize {
+     message.raw_message.len() * COPIES + (text_len(message) * PER_TEXT_BYTE).min(MAX_TEXT_COST)
+ }
+ 
+@@ -75,29 +47,13 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn large_messages_share_the_memory() {
+-        static TOTAL: Semaphore = Semaphore::const_new(TOTAL_MB);
+-        let acquire = |raw: &[u8]| {
+-            WorkingMemory::acquire_from(&TOTAL, needed(&MessageParser::new().parse(raw).unwrap()))
+-        };
+-        let small = message("text/plain", 50_000);
+-        let text = message("text/plain", 2 * MB);
+-        let largest = message("application/pdf", 104 * MB);
+-
+-        // A message of the largest size is taken, alone
+-        let held = acquire(&largest).expect("the largest message");
+-        assert!(acquire(&text).is_some());
+-        assert!(acquire(&largest).is_none());
+-        assert!(acquire(&small).is_some());
+-        drop(held);
+-
+-        // Text costs more than its size
+-        let held = std::iter::from_fn(|| acquire(&text))
+-            .take(100)
+-            .collect::<Vec<_>>();
+-        assert_eq!(held.len(), TOTAL_MB / 88);
+-        assert!(acquire(&small).is_some());
+-        drop(held);
+-        assert_eq!(TOTAL.available_permits(), TOTAL_MB);
++    fn a_message_needs_its_copies_and_its_text() {
++        let needed = |raw: &[u8]| needed(&MessageParser::new().parse(raw).unwrap());
++        let binary = message("application/pdf", 10 * MB);
++        assert!((40 * MB..41 * MB).contains(&needed(&binary)));
++        let text = message("text/plain", 50_000);
++        assert!((50_000 * 68..50_000 * 72).contains(&needed(&text)));
++        let long_text = message("text/plain", 10 * MB);
++        assert!((120 * MB..121 * MB).contains(&needed(&long_text)));
+     }
+ }
+diff --git a/crates/smtp/src/inbound/rcpt.rs b/crates/smtp/src/inbound/rcpt.rs
+index e1e6bcd..5142aca 100644
+--- a/crates/smtp/src/inbound/rcpt.rs
++++ b/crates/smtp/src/inbound/rcpt.rs
+@@ -83,6 +83,14 @@ impl<T: SessionStream> Session<T> {
+                 .await;
+         }
+ 
++        if !self
++            .reserve_memory(3 * to.address.len() + to.orcpt.as_ref().map_or(0, |orcpt| orcpt.len()))
++        {
++            return self
++                .write(b"452 4.3.1 Too many messages at once, try again later.\r\n")
++                .await;
++        }
++
+         // Build RCPT
+         let address_lcase = to.address.to_lowercase_address(true);
+         let rcpt = SessionAddress {
+diff --git a/crates/smtp/src/inbound/session.rs b/crates/smtp/src/inbound/session.rs
+index 02b13b8..be36680 100644
+--- a/crates/smtp/src/inbound/session.rs
++++ b/crates/smtp/src/inbound/session.rs
+@@ -7,7 +7,7 @@
+ use common::{
+     config::{server::ServerProtocol, smtp::session::Mechanism},
+     expr::{self, functions::ResolveVariable, *},
+-    network::SessionStream,
++    network::{SessionStream, memory::MessageMemory},
+ };
+ 
+ use compact_str::ToCompactString;
+@@ -26,6 +26,9 @@ use crate::core::{Session, State};
+ 
+ use super::auth::SaslToken;
+ 
++pub(super) const TOO_MANY_LARGE: &[u8] =
++    b"452 4.3.1 Too many large messages at once, try again later.\r\n";
++
+ impl<T: SessionStream> Session<T> {
+     pub async fn ingest(&mut self, bytes: &[u8]) -> Result<bool, ()> {
+         let mut iter = bytes.iter();
+@@ -82,6 +85,7 @@ impl<T: SessionStream> Session<T> {
+                                     } else {
+                                         self.data.message.reserve(chunk_size);
+                                     }
++                                    self.data.chunk_end = self.data.message.len() + chunk_size;
+                                     State::Bdat(BdatReceiver::new(chunk_size, is_last))
+                                 } else {
+                                     trc::event!(
+@@ -91,6 +95,7 @@ impl<T: SessionStream> Session<T> {
+                                         Limit = self.params.max_message_size,
+                                     );
+ 
++                                    self.reset();
+                                     State::SkipData(
+                                         DummyDataReceiver::new_bdat(chunk_size),
+                                         b"552 5.3.4 Message too big for system.\r\n",
+@@ -362,7 +367,11 @@ impl<T: SessionStream> Session<T> {
+                     }
+                 },
+                 State::Data(receiver) => {
+-                    if self.data.message.len() + bytes.len() < self.params.max_message_size {
++                    if !self.reserve_memory(bytes.len()) {
++                        self.reset();
++                        state =
++                            State::SkipData(DummyDataReceiver::new_data(receiver), TOO_MANY_LARGE);
++                    } else if self.data.message.len() + bytes.len() < self.params.max_message_size {
+                         if receiver.ingest(&mut iter, &mut self.data.message) {
+                             let message = self.queue_message().await;
+                             let num_responses = if self.instance.protocol == ServerProtocol::Smtp {
+@@ -391,6 +400,7 @@ impl<T: SessionStream> Session<T> {
+                             Limit = self.params.max_message_size,
+                         );
+ 
++                        self.reset();
+                         state = State::SkipData(
+                             DummyDataReceiver::new_data(receiver),
+                             b"552 5.3.4 Message too big for system.\r\n",
+@@ -398,7 +408,14 @@ impl<T: SessionStream> Session<T> {
+                     }
+                 }
+                 State::Bdat(receiver) => {
+-                    if receiver.ingest(&mut iter, &mut self.data.message) {
++                    if !self.reserve_memory(bytes.len()) {
++                        let bytes_left = self.data.chunk_end - self.data.message.len();
++                        self.reset();
++                        state = State::SkipData(
++                            DummyDataReceiver::new_bdat(bytes_left),
++                            TOO_MANY_LARGE,
++                        );
++                    } else if receiver.ingest(&mut iter, &mut self.data.message) {
+                         if receiver.is_last {
+                             let message = self.queue_message().await;
+                             if !message.is_empty() {
+@@ -483,11 +500,28 @@ impl<T: SessionStream> Session<T> {
+ }
+ 
+ impl<T: AsyncWrite + AsyncRead + Unpin> Session<T> {
++    /// Reserves the memory that the message will use with `more` bytes, unless the sender is
++    /// signed in.
++    pub(super) fn reserve_memory(&mut self, more: usize) -> bool {
++        self.data.authenticated_as.is_some() || {
++            let recipients: usize = self
++                .data
++                .rcpt_to
++                .iter()
++                .map(|rcpt| 3 * rcpt.address.len() + rcpt.dsn_info.as_ref().map_or(0, String::len))
++                .sum();
++            self.data
++                .memory
++                .receive(recipients + self.data.message.len() + more)
++        }
++    }
++
+     pub fn reset(&mut self) {
+         self.data.mail_from = None;
+         self.data.spf_mail_from = None;
+         self.data.rcpt_to.clear();
+         self.data.message = Vec::with_capacity(0);
++        self.data.memory = MessageMemory::default();
+         self.data.priority = 0;
+         self.data.delivery_by = 0;
+         self.data.future_release = 0;
+diff --git a/crates/smtp/src/inbound/spawn.rs b/crates/smtp/src/inbound/spawn.rs
+index 20b8cd1..e039f39 100644
+--- a/crates/smtp/src/inbound/spawn.rs
++++ b/crates/smtp/src/inbound/spawn.rs
+@@ -13,10 +13,13 @@ use common::{
+     config::smtp::session::Stage,
+     network::{self, SessionManager, SessionStream},
+ };
+-use std::time::Instant;
++use std::time::{Duration, Instant};
+ use tokio_rustls::server::TlsStream;
+ use trc::{SecurityEvent, SmtpEvent};
+ 
++/// How often a session with an unfinished message looks whether it is overdue.
++const OVERDUE_CHECK: Duration = Duration::from_secs(5);
++
+ impl SessionManager for SmtpSessionManager {
+     async fn handle<T: SessionStream>(self, session: network::SessionData<T>) {
+         // Build server and create session
+@@ -142,11 +145,32 @@ impl<T: SessionStream> Session<T> {
+     pub async fn handle_conn(&mut self) -> bool {
+         let mut buf = vec![0; 8192];
+         let mut shutdown_rx = self.instance.shutdown_rx.clone();
++        let mut last_read = Instant::now();
+ 
+         loop {
++            // A message that keeps others out may not take its time
++            if self.data.memory.is_overdue() {
++                trc::event!(
++                    Smtp(SmtpEvent::TimeLimitExceeded),
++                    SpanId = self.data.session_id,
++                    Size = self.data.message.len(),
++                    Details = "Unfinished message while others wait for memory",
++                );
++
++                self.write(b"421 4.3.1 Too many messages at once, try again later.\r\n")
++                    .await
++                    .ok();
++                break;
++            }
++            let idle_timeout = self.params.timeout.saturating_sub(last_read.elapsed());
++
+             tokio::select! {
+                 result = tokio::time::timeout(
+-                    self.params.timeout,
++                    if self.data.memory.is_empty() {
++                        idle_timeout
++                    } else {
++                        idle_timeout.min(OVERDUE_CHECK)
++                    },
+                     self.read(&mut buf)) => {
+                         match result {
+                             Ok(Ok(bytes_read)) => {
+@@ -154,7 +178,7 @@ impl<T: SessionStream> Session<T> {
+                                     if Instant::now() < self.data.valid_until && bytes_read <= self.data.bytes_left  {
+                                         self.data.bytes_left -= bytes_read;
+                                         match Box::pin(self.ingest(&buf[..bytes_read])).await {
+-                                            Ok(true) => (),
++                                            Ok(true) => last_read = Instant::now(),
+                                             Ok(false) => {
+                                                 return true;
+                                             }
+@@ -219,6 +243,7 @@ impl<T: SessionStream> Session<T> {
+                             Ok(Err(_)) => {
+                                 break;
+                             }
++                            Err(_) if last_read.elapsed() < self.params.timeout => (),
+                             Err(_) => {
+                                 trc::event!(
+                                     Network(trc::NetworkEvent::Timeout),
+-- 
+2.52.0
+

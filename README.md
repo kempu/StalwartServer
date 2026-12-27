@@ -23,7 +23,7 @@ Work Suite, on what the server sends and shows in place of the vendor's. `0029` 
 accounts a signed-in person can find, and `0030` about whose replies the spam filter trusts.
 `0040` to `0048` are security fixes about what one person can reach, change or pass on of another's:
 some from upstream's 0.16 branch after 0.16.27, some from its 1.x releases, and `0048` this
-repository's own. `0060` to `0065` close holes in what a stranger's mail, or a user's own filter,
+repository's own. `0060` to `0066` close holes in what a stranger's mail, or a user's own filter,
 can make the server do, and set the TLS it offers.
 `0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
 1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
@@ -77,9 +77,10 @@ comes from. Each patch's commit message says what it changes.
 | [`0063`](patches/0063-sieve-scripts-have-a-work-budget.patch) | A user's Sieve script was limited in the number of instructions, not in what one costs: a regular expression with backtracking, a `*?*?…` match or a replacement that grows a variable kept a thread busy for minutes per message. A `notify` by mail did not count as an outgoing message. Vacation replies and notifications also answered automated mail (`Auto-Submitted`), a header the engine no longer recognised. | Every search, copy and comparison is charged to one budget per run. A script that uses it up stops, and the message is kept in the Inbox. Expressions of users' scripts run on an engine without backtracking; a look-around, a back-reference and the other constructs that need it are refused when the script is saved. `notify` counts as an outgoing message. Automated mail gets no reply or notification. |
 | [`0064`](patches/0064-listeners-prefer-post-quantum-tls.patch) | The TLS listeners preferred X25519, and offered X25519, P-256 and TLS 1.2 on every port. A listener whose TLS could not be configured came up in plain text. | `SecP384r1MLKEM1024`, then `X25519MLKEM768`, then P-384, on TLS 1.3 only. Port 25 alone also takes TLS 1.2, X25519 and P-256, last: other mail servers without anything better would otherwise deliver in plain text. ACME and self-signed certificates have P-384 keys. A listener whose TLS cannot be configured does not start. |
 | [`0065`](patches/0065-parsing-a-message-has-a-memory-bound.patch) | Parsing a message, and the spam filter's reading of its text, used up to 240 times its size in memory: a list of one-letter addresses, a body of one-letter words or many empty parts of a few megabytes took a gigabyte. Messages nested in one another ended the server with 1 MB. Port 25 takes 100 MB from anyone. | The parser spends at most 16 MB on a message's parts, header fields, addresses and other list items, attached messages included, follows at most 100 levels, and takes 1 MB of header fields. Port 25 takes three quarters of that and answers `550 5.6.0` beyond it: about 20,000 recipients in `To` and `Cc`, or 3,000 attachments, still pass. Nothing is left out of a message that is taken. The spam filter reads 1 MB of text (4 MB of HTML) of the body, and as much of the attached texts; a message with more is delivered whole and tagged `TEXT_PARTLY_READ`. Large messages from outside share 512 MB while they are checked, and wait (`452`) when it is used up. |
+| [`0066`](patches/0066-unfinished-input-has-a-memory-bound.patch) | What someone had sent but not finished was held without a common limit, before sign-in on every port: eleven unfinished messages of 99 MB, fourteen IMAP or ManageSieve logins with a 40 MB password, or some 700 `POST /api/…` requests ended a server with 1.25 GB. So did twenty queued messages of 40 MB that were due for a mailbox at the same moment. | Messages being received from senders that are not signed in draw on the 512 MB of `0065` as they grow, 256 MB of it at most, and delivering a large message to a mailbox waits for its part of it. The first 256 KB of each message, and the checks of small ones, have memory of their own, so ordinary mail is taken meanwhile. Beyond it the answer is `452`, what was received is freed, and once others are refused, a message older than a minute is ended with `421`. IMAP and ManageSieve take 32 KB per request before sign-in, HTTP at most 64 KB of header fields, and 32 KB in a body that needs no sign-in. At most 2048 mail server connections, and 3072 connections that are web or not signed in, are open at once, whatever the listeners' own limits say. After a refused `BDAT` chunk the sender starts again with `MAIL`; the server used to queue the rest as the whole message. |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
-reindex once (`0003` to `0065` do not touch the index). The image says which index it writes: the label
+reindex once (`0003` to `0066` do not touch the index). The image says which index it writes: the label
 `io.github.kempu.stalwart-server.search-index-format` (from `SEARCH_INDEX_FORMAT` in
 `upstream.lock`) changes exactly when the index does, so a deployment can compare it with what
 its database was last reindexed to and reindex only then. The harness's `rollout` mode rehearses
@@ -133,9 +134,11 @@ are refused), and `0064` in `cargo test -p common --lib config::server::tls` (th
 version real handshakes agree on, per port). `0065` carries tests in
 `cargo test -p mail-parser --features full_encoding` (what crafted header fields and parts make the
 parser allocate, measured at the allocator; that ordinary large mail is taken whole; that a message
-that was taken in still parses with the fields the server adds), in `-p smtp` as above (how large
-messages share the memory) and in `-p spam-filter --lib` (how much text is read). The hardening
-harness below checks them on a running server.
+that was taken in still parses with the fields the server adds), in `-p smtp` as above (how much
+memory the checks of a message need) and in `-p spam-filter --lib` (how much text is read), and
+`0066` in `-p common --lib network::memory` (how messages share the memory, when a slow one gives it
+up, and how many connections there may be). The hardening harness below checks them on a running
+server, and is what checks the limits of `0066` on each port.
 
 ### The Sieve engine and the mail parser
 
@@ -335,12 +338,14 @@ harness/run.sh hardening stock             # upstream's image: records the holes
 harness/run.sh hardening patched IMAGE     # a patched image
 ```
 
-`hardening` measures `0060` and `0062` to `0065` on a running server: which TLS groups and
+`hardening` measures `0060` and `0062` to `0066` on a running server: which TLS groups and
 versions port 465 and port 25 agree on, and which they prefer; that a malformed `From` is refused
 and an ordinary one is not; that a line break in `ENVID` or `ORCPT` is refused; that a script with a
 backtracking expression cannot be saved; that a message whose script would run for minutes
-arrives within one; and how much memory the server, in a container of 1280 MB, uses for one crafted
-message near the size limit. It needs an OpenSSL of 3.5 or later on the host, for the post-quantum groups.
+arrives within one; how much memory the server, in a container of 1280 MB, uses for one crafted
+message near the size limit, and for many connections on ports 25, 993, 4190 and 8080 that never
+finish what they send, and for large deliveries at the same moment; and that ordinary mail is taken
+meanwhile. It needs an OpenSSL of 3.5 or later on the host, for the post-quantum groups.
 Run it with the image being deployed, and on every upstream update.
 
 ## Hygiene

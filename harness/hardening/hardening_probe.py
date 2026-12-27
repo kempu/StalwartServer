@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The hardening probe: what the server refuses, seen from outside.
 
-Five claims are measured here, never read from source:
+Six claims are measured here, never read from source:
 
   1. Mail whose From address the DMARC check would read as another domain than a mail program
      shows is refused on port 25 (patch 0060). Upstream takes it.
@@ -17,6 +17,11 @@ Five claims are measured here, never read from source:
   5. A message from outside does not make the server use memory out of proportion to it
      (patch 0065). The container has 1280 MB. Upstream dies of one message of 2 MB with nested
      parts, or of one near the size limit with a long address list or a text of short words.
+  6. Nor does what someone sends without finishing it or signing in (patch 0066): messages
+     without an end on port 25, literals on the IMAP and ManageSieve ports, HTTP requests.
+     Ordinary mail is taken meanwhile, and large mail again after a minute. Upstream dies of
+     eleven such messages, or of fourteen such literals. It also dies of twenty messages of
+     40 MB that are due for delivery at the same moment.
 
 Run through `run.sh hardening EXPECT [IMAGE]`, EXPECT being `stock` or `patched`. It needs an
 `openssl` of at least 3.5, the first with ML-KEM.
@@ -24,9 +29,13 @@ Run through `run.sh hardening EXPECT [IMAGE]`, EXPECT being `stock` or `patched`
 Standard library only, and every name and address in it is invented.
 """
 
+import datetime
 import json
 import os
+import resource
+import select
 import smtplib
+import socket
 import ssl
 import subprocess
 import sys
@@ -42,6 +51,9 @@ SIEVE = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:sieve"]
 SENDER = "alex.chen@sender.harness.example.org"
 # A delivery the script holds up arrives far later than this, or never.
 QUIET = 60
+HTTP_PORT = int(os.environ.get("HARNESS_HTTP_PORT", "18080"))
+IMAPS_PORT = int(os.environ.get("HARNESS_IMAPS_PORT", "12993"))
+SIEVE_PORT = int(os.environ.get("HARNESS_SIEVE_PORT", "12419"))
 # Port 25 takes five connections a second from one address and closes the rest.
 PACE = 0.3
 MB = 1024 * 1024
@@ -193,8 +205,12 @@ def docker(*args):
 
 
 def container():
-    return docker("ps", "-aq", "--filter", "label=com.docker.compose.project=stalwart-search-harness",
-                  "--filter", "label=com.docker.compose.service=stalwart")
+    project = os.environ.get("COMPOSE_PROJECT_NAME", "stalwart-search-harness")
+    found = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={project}",
+                   "--filter", "label=com.docker.compose.service=stalwart")
+    if not found:
+        raise SystemExit(f"no server container in the compose project {project}")
+    return found
 
 
 def restart():
@@ -262,14 +278,182 @@ def check_memory(patched):
         expect(code == 250, f"an ordinary message is still accepted ({code})")
 
 
+def connect(port, tls):
+    s = socket.create_connection(("127.0.0.1", port), timeout=60)
+    if tls:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        s = context.wrap_socket(s)
+    return s
+
+
+def answers(s, *lines):
+    """Sends lines one after the other and returns the answers' first lines."""
+    out = []
+    for line in lines:
+        s.sendall(line)
+        answer = s.recv(4096).decode()
+        if not answer:
+            raise ConnectionError("the server closed the connection")
+        out.append(answer.splitlines()[0])
+    return out
+
+
+def begin(body, command=b"DATA\r\n"):
+    """A session on port 25 that has sent `body` but not the end of it."""
+    time.sleep(PACE)
+    s = connect(SMTP_PORT, False)
+    s.recv(4096)
+    sender = f"alex.chen@{uuid.uuid4().hex[:8]}.harness.example.org"
+    envelope = answers(s, b"EHLO sender.harness.example.org\r\n", f"MAIL FROM:<{sender}>\r\n".encode(),
+                       f"RCPT TO:<{p.USER}>\r\n".encode())
+    if not envelope[-1].startswith("250"):
+        raise SystemExit(f"the envelope was refused: {envelope}")
+    if command == b"DATA\r\n":
+        answers(s, command)
+        s.sendall(body)
+    else:
+        s.sendall(command + body)
+    return s
+
+
+def check_unfinished(patched):
+    """Many who send much and never finish it, on each port that anyone can reach."""
+    def hold(what, count, open_one):
+        restart()
+        held = []
+        for _ in range(count):
+            try:
+                held.append(open_one())
+            except OSError:
+                pass  # The server has closed it, or is gone
+        time.sleep(3)
+        used = peak()
+        print(f"      {what}: {len(held)} of {count} connections held, peak memory {used} MB")
+        expect(used is not None and used < 1100 if patched else used is None,
+               f"{what}: the server {'stays up' if patched else 'dies'}")
+        return held
+
+    # An address that sends such things would be banned
+    p.call(p.ADMIN, ["x:AllowedIp/set", {"create": {
+        str(i): {"address": net} for i, net in enumerate(["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])
+    }}, "a"], auth=p.ADMIN_AUTH)
+    literal = b"a" * (40 * MB)
+    def imap():
+        s = connect(IMAPS_PORT, True)
+        s.recv(4096)
+        s.sendall(b"a LOGIN {%d+}\r\n" % len(literal) + literal)
+        return s
+    def sieve():
+        s = connect(SIEVE_PORT, False)
+        s.recv(4096)
+        s.sendall(b'AUTHENTICATE "PLAIN" {%d+}\r\n' % len(literal) + literal)
+        return s
+    hold("literals on the IMAP port", 20, imap)
+    hold("literals on the ManageSieve port", 20, sieve)
+    def http():
+        s = connect(HTTP_PORT, False)
+        s.sendall(b"POST /api/auth HTTP/1.1\r\nHost: harness.example.org\r\nContent-Length: 1048000\r\n\r\n"
+                  + b" " * 1_040_000)
+        return s
+    hold("bodies on the HTTP port", 1000, http)
+
+    body = message(f"Alex Chen <{SENDER}>", "an unfinished message", fill("QUJD" * 18 + "\r\n", LARGEST))
+    started = time.time()
+    held = hold("messages on port 25", 14, lambda: begin(body))
+    if not patched:
+        return
+    code, _ = send(message(f"Alex Chen <{SENDER}>", "an ordinary message meanwhile", "x\r\n" * 60_000))
+    expect(code == 250, f"an ordinary message is accepted meanwhile ({code})")
+    # The last ones found no room. They are told when they finish, and the session goes on
+    expect(answers(held[-1], b"\r\n.\r\n", b"NOOP\r\n", b"DATA\r\n") ==
+           ["452 4.3.1 Too many large messages at once, try again later.", "250 2.0.0 OK",
+            "503 5.5.1 MAIL is required first."], "a message without room is refused as a whole")
+    # Nothing of a message is taken when one of its chunks was refused
+    size = 70 * MB
+    chunked = begin(body[:size], b"BDAT %d\r\n" % size)
+    expect(answers(chunked, b"", b"BDAT 3 LAST\r\nx\r\n", b"RSET\r\n") ==
+           ["452 4.3.1 Too many large messages at once, try again later.", "503 5.5.1 MAIL is required first.",
+            "250 2.0.0 OK"], "a message with a refused chunk is refused as a whole")
+    # The ones that keep the room lose it after a minute
+    time.sleep(max(0, 75 - (time.time() - started)))
+    # One that is given up makes room at once, also when its connection stays open
+    given_up, codes = [], []
+    for _ in range(3):
+        given_up.append(begin(body, b"BDAT %d\r\n" % len(body)))
+        codes += [answer[:3] for answer in answers(given_up[-1], b"", b"RSET\r\n")]
+    expect(codes == ["250"] * 6, f"three messages of the largest size are received and given up ({codes})")
+    code, _ = send(crafted(content_type="application/octet-stream", body=fill("QUJD" * 18 + "\r\n", LARGEST)),
+                   timeout=300)
+    expect(code == 250, f"a message of the largest size is accepted again ({code})")
+    used = peak()
+    expect(used is not None and used < 1100, f"the server stays up ({used} MB)")
+
+
+def check_connections(patched):
+    """The HTTP port takes 64 KB of header fields at most, and 3072 connections."""
+    restart()
+    s = connect(HTTP_PORT, False)
+    s.sendall(b"GET / HTTP/1.1\r\nHost: harness.example.org\r\n" + (b"X-A: " + b"a" * 1995 + b"\r\n") * 40 + b"\r\n")
+    answer = s.recv(4096).decode().split("\r\n")[0]
+    expect((" 431 " in answer) is patched, f"80 KB of header fields {'are refused' if patched else 'are taken'}: {answer}")
+
+    count = 3200
+    held = [connect(HTTP_PORT, False) for _ in range(count)]
+    time.sleep(5)
+    poll = select.poll()
+    for s in held:
+        poll.register(s, select.POLLIN)
+    closed = len(poll.poll(0))
+    expect(closed >= count - 3072 if patched else closed == 0, f"{closed} of {count} connections are closed at once")
+    code, _ = send(message(f"Alex Chen <{SENDER}>", "an ordinary message meanwhile", "x\r\n" * 60_000))
+    expect(code == 250, f"an ordinary message is accepted meanwhile ({code})")
+    for s in held:
+        s.close()
+
+
+def check_deliveries(patched):
+    """Large messages that are due at the same moment, as after a restart with a full queue."""
+    count = 20
+    restart()
+    # Without the slow script, which is not what is measured here
+    p.call(SIEVE, ["SieveScript/set", {"accountId": p.account(p.session()), "onSuccessDeactivateScript": True}, "s"])
+    due = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=90)
+    raw = (message(p.USER, "a large message").replace(b"utf-8", b"iso-8859-1")
+           + fill("\xff" * 60 + "\r\n", 40 * MB).encode("latin-1"))
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    for _ in range(count):
+        with smtplib.SMTP_SSL("127.0.0.1", SMTPS_PORT, timeout=60, context=context) as s:
+            s.login(p.USER, os.environ["HARNESS_USER_PASSWORD"])
+            s.docmd("MAIL", f"FROM:<{p.USER}> HOLDUNTIL={due:%Y-%m-%dT%H:%M:%SZ}")
+            s.rcpt(p.USER)
+            code, _ = s.data(raw)
+            if code != 250:
+                raise SystemExit(f"a large message was not queued: {code}")
+    time.sleep(max(0, due.timestamp() - time.time()) + 45)
+    used = peak()
+    print(f"      {count} large deliveries at once: peak memory {used} MB")
+    expect(used is not None and used < 1100 if patched else used is None,
+           f"{count} large deliveries at once: the server {'stays up' if patched else 'dies'}")
+
+
 def main():
     patched = {"stock": False, "patched": True}[sys.argv[1]]
+    # For the connections held open at the same time
+    resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
     p.create_account()
     check_tls(patched)
     check_from(patched)
     check_envelope(patched)
     check_memory(patched)
+    check_unfinished(patched)
+    check_connections(patched)
     check_sieve(patched)
+    # Last: a server that dies of the deliveries does so again after every restart
+    check_deliveries(patched)
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} check(s) failed")
     print("all checks passed")
