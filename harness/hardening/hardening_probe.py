@@ -133,8 +133,12 @@ def check_sieve(patched):
     delivered = False
     while not delivered and time.time() < deadline:
         time.sleep(1)
-        delivered = bool(p.call(p.MAIL, ["Email/query", {"accountId": acc, "filter": {"subject": subject}}, "q"])
-                         ["q"]["ids"])
+        try:
+            delivered = bool(p.call(p.MAIL, ["Email/query", {"accountId": acc, "filter": {"subject": subject}}, "q"])
+                             ["q"]["ids"])
+        except OSError:
+            # Upstream's server may answer nobody while the script runs
+            pass
     expect(delivered == patched, f"the slow script's message is delivered within {QUIET} s: {delivered}")
 
 
@@ -264,8 +268,8 @@ def main():
     check_tls(patched)
     check_from(patched)
     check_envelope(patched)
-    check_sieve(patched)
     check_memory(patched)
+    check_sieve(patched)
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} check(s) failed")
     print("all checks passed")
