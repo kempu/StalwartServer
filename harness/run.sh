@@ -57,7 +57,9 @@ if [ "${1:-}" = push ]; then
       -extfile ext -out push.pem 2>/dev/null
     cp ca.pem bundle.pem
     rm ca.key push.csr ext
-    chmod 644 ./*
+    # The server runs as another user, which on Linux may not enter mktemp's 0700 directory.
+    # The one key left in it is for a name that exists only here, and lasts a day.
+    chmod 644 ./* && chmod 755 .
   )
   COMPOSE+=(-f push/docker-compose.push.yml)
 elif [ "${1:-}" = hardening ]; then
