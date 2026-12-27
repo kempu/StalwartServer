@@ -1,7 +1,13 @@
 # The push harness: the search harness plus a stand-in for the push relay. Layered over
 # ../docker-compose.yml by `run.sh push`. See push_probe.py.
 #
-# The catcher answers on https://push.harness.test (a name only this compose network
+# The server posts to public addresses only (patch 0040), so the catcher has one: `relay` is a
+# bridge network of this machine's whose subnet is a public one that carries nothing a harness
+# needs (AS112's, which only answers for misdirected reverse DNS). Nothing on it leaves the
+# machine. The same catcher has a second name on the ordinary, private network:
+# push-internal.harness.test, which the server must not reach.
+#
+# The catcher answers on https://push.harness.test (a name only this compose project
 # resolves) with a certificate from a CA generated per run; the server under test trusts
 # that CA and nothing else, through SSL_CERT_FILE, because Stalwart
 # accepts only https push URLs and verifies their certificates. SMTP is published to
@@ -16,6 +22,8 @@ services:
       - ${HARNESS_PUSH_CERTS:?run.sh sets it}:/certs:ro
     networks:
       default:
+        aliases: [push-internal.harness.test]
+      relay:
         aliases: [push.harness.test]
     ports:
       - "127.0.0.1:${HARNESS_CATCHER_PORT:-18081}:8081"
@@ -24,9 +32,16 @@ services:
     depends_on:
       catcher:
         condition: service_started
+    networks: [default, relay]
     environment:
       SSL_CERT_FILE: /harness-ca/bundle.pem
     volumes:
       - ${HARNESS_PUSH_CERTS}:/harness-ca:ro
     ports:
       - "127.0.0.1:${HARNESS_SMTP_PORT:-12525}:25"
+
+networks:
+  relay:
+    ipam:
+      config:
+        - subnet: 192.175.48.0/24

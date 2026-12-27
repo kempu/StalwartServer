@@ -1,0 +1,254 @@
+From 4d14aa061434626e0810cbf4a2bc5f8c28ef7be0 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:54:29 +0200
+Subject: [PATCH] itip: the sender of a local submission is its envelope
+ address
+
+A calendar message is acted on when its sender is the organizer, or for
+a reply an attendee. The sender was read from the From header, which is
+right for mail from outside, where DMARC has checked it. For mail
+submitted here the header is whatever the user wrote: any account could
+cancel or change a meeting in another's calendar in the organizer's
+name.
+
+For a message that was submitted with authentication the sender is now
+the envelope address, which the server compares with the account that
+signed in (mustMatchSender). The scheduling messages the server writes
+itself are not submissions and are unchanged.
+
+This is upstream's fix from its 0.16 branch, adapted to 0.16.27.
+
+Measured by the access harness.
+---
+ crates/email/src/message/delivery.rs | 20 +++++++++++++++++---
+ crates/email/src/message/ingest.rs   | 27 +++++++++++++++++----------
+ crates/email/src/sieve/ingest.rs     |  9 +++++----
+ crates/http/src/form/mod.rs          |  6 ++++--
+ crates/smtp/src/outbound/local.rs    | 14 ++++++++++----
+ 5 files changed, 53 insertions(+), 23 deletions(-)
+
+diff --git a/crates/email/src/message/delivery.rs b/crates/email/src/message/delivery.rs
+index f65faeca..2b61f1f5 100644
+--- a/crates/email/src/message/delivery.rs
++++ b/crates/email/src/message/delivery.rs
+@@ -19,10 +19,23 @@ use types::blob_hash::BlobHash;
+ 
+ pub const ORCPT_ADDR_TYPE: &str = "rfc822;";
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum SenderAuthentication {
++    Unauthenticated,
++    DmarcPass,
++    Submission,
++}
++
++impl SenderAuthentication {
++    pub fn is_authenticated(&self) -> bool {
++        !matches!(self, SenderAuthentication::Unauthenticated)
++    }
++}
++
+ #[derive(Debug)]
+ pub struct IngestMessage {
+     pub sender_address: String,
+-    pub sender_authenticated: bool,
++    pub sender_authentication: SenderAuthentication,
+     pub recipients: Vec<IngestRecipient>,
+     pub message_blob: BlobHash,
+     pub message_size: u64,
+@@ -186,7 +199,8 @@ impl MailDelivery for Server {
+                                 received_at: None,
+                                 source: IngestSource::Smtp {
+                                     deliver_to: &rcpt.address,
+-                                    is_sender_authenticated: message.sender_authenticated,
++                                    envelope_from: &message.sender_address,
++                                    sender_authentication: message.sender_authentication,
+                                     is_spam: rcpt.is_spam(),
+                                 },
+                                 session_id: message.session_id,
+@@ -199,7 +213,7 @@ impl MailDelivery for Server {
+                                 &message.message_blob,
+                                 &raw_message,
+                                 &message.sender_address,
+-                                message.sender_authenticated,
++                                message.sender_authentication,
+                                 &rcpt,
+                                 message.session_id,
+                                 active_script,
+diff --git a/crates/email/src/message/ingest.rs b/crates/email/src/message/ingest.rs
+index f3d3deef..bef1b4d6 100644
+--- a/crates/email/src/message/ingest.rs
++++ b/crates/email/src/message/ingest.rs
+@@ -10,6 +10,7 @@ use crate::{
+     mailbox::{INBOX_ID, JUNK_ID, SENT_ID, TRASH_ID, UidMailbox},
+     message::{
+         crypto::EncryptionFlags,
++        delivery::SenderAuthentication,
+         index::{IndexMessage, extractors::VisitText},
+         metadata::{MessageData, MessageMetadata},
+     },
+@@ -80,7 +81,8 @@ pub struct IngestEmail<'x> {
+ pub enum IngestSource<'x> {
+     Smtp {
+         deliver_to: &'x str,
+-        is_sender_authenticated: bool,
++        envelope_from: &'x str,
++        sender_authentication: SenderAuthentication,
+         is_spam: bool,
+     },
+     Jmap {
+@@ -244,7 +246,8 @@ impl EmailIngest for Server {
+         let is_spam = match params.source {
+             IngestSource::Smtp {
+                 deliver_to,
+-                is_sender_authenticated,
++                envelope_from,
++                sender_authentication,
+                 mut is_spam,
+             } => {
+                 // Add delivered to header
+@@ -272,7 +275,7 @@ impl EmailIngest for Server {
+                             .and_then(|s| s.address())
+                             .and_then(sanitize_email)
+                         && sender != deliver_to
+-                        && is_sender_authenticated
++                        && sender_authentication.is_authenticated()
+                         && self
+                             .document_exists(
+                                 account_id,
+@@ -300,7 +303,7 @@ impl EmailIngest for Server {
+                     // a contact, only an authenticated sender is trusted: the headers that
+                     // make a message a reply are written by whoever sends it.
+                     if is_spam
+-                        && is_sender_authenticated
++                        && sender_authentication.is_authenticated()
+                         && self.core.spam.trusted_reply
+                         && let Some(thread_id) = thread_result.thread_id
+                     {
+@@ -375,7 +378,7 @@ impl EmailIngest for Server {
+                 // iMIP processing
+                 if self.core.groupware.itip_enabled
+                     && !is_spam
+-                    && is_sender_authenticated
++                    && sender_authentication.is_authenticated()
+                     && params
+                         .access_token
+                         .has_permission(Permission::CalendarSchedulingReceive)
+@@ -396,11 +399,15 @@ impl EmailIngest for Server {
+                         {
+                             if itip_message.len() < self.core.groupware.itip_inbound_max_ical_size {
+                                 if let Some(sender) = sender.get_or_insert_with(|| {
+-                                    message
+-                                        .from()
+-                                        .and_then(|s| s.first())
+-                                        .and_then(|s| s.address())
+-                                        .and_then(sanitize_email)
++                                    if sender_authentication == SenderAuthentication::Submission {
++                                        sanitize_email(envelope_from)
++                                    } else {
++                                        message
++                                            .from()
++                                            .and_then(|s| s.first())
++                                            .and_then(|s| s.address())
++                                            .and_then(sanitize_email)
++                                    }
+                                 }) {
+                                     match self
+                                         .itip_ingest(
+diff --git a/crates/email/src/sieve/ingest.rs b/crates/email/src/sieve/ingest.rs
+index 12c17c00..02ee109d 100644
+--- a/crates/email/src/sieve/ingest.rs
++++ b/crates/email/src/sieve/ingest.rs
+@@ -9,7 +9,7 @@ use crate::{
+     cache::{MessageCacheFetch, mailbox::MailboxCacheAccess},
+     mailbox::{INBOX_ID, TRASH_ID, manage::MailboxFnc},
+     message::{
+-        delivery::{AutogeneratedMessage, IngestRecipient},
++        delivery::{AutogeneratedMessage, IngestRecipient, SenderAuthentication},
+         ingest::{EmailIngest, IngestEmail, IngestSource, IngestedEmail},
+     },
+ };
+@@ -55,7 +55,7 @@ pub trait SieveScriptIngest: Sync + Send {
+         blob_hash: &BlobHash,
+         raw_message: &[u8],
+         envelope_from: &str,
+-        envelope_from_authenticated: bool,
++        sender_authentication: SenderAuthentication,
+         envelope_to: &IngestRecipient,
+         session_id: u64,
+         active_script: ActiveScript,
+@@ -93,7 +93,7 @@ impl SieveScriptIngest for Server {
+         blob_hash: &BlobHash,
+         raw_message: &[u8],
+         envelope_from: &str,
+-        envelope_from_authenticated: bool,
++        sender_authentication: SenderAuthentication,
+         envelope_to: &IngestRecipient,
+         session_id: u64,
+         active_script: ActiveScript,
+@@ -554,7 +554,8 @@ impl SieveScriptIngest for Server {
+                         received_at: None,
+                         source: IngestSource::Smtp {
+                             deliver_to: envelope_to.address.as_str(),
+-                            is_sender_authenticated: envelope_from_authenticated,
++                            envelope_from,
++                            sender_authentication,
+                             is_spam: envelope_to.is_spam() && !sieve_message.did_file_into,
+                         },
+                         session_id,
+diff --git a/crates/http/src/form/mod.rs b/crates/http/src/form/mod.rs
+index 27c7e677..eb779ab1 100644
+--- a/crates/http/src/form/mod.rs
++++ b/crates/http/src/form/mod.rs
+@@ -12,7 +12,9 @@ use common::{
+     network::ip_rate_key,
+     psl,
+ };
+-use email::message::delivery::{IngestMessage, IngestRecipient, LocalDeliveryStatus, MailDelivery};
++use email::message::delivery::{
++    IngestMessage, IngestRecipient, LocalDeliveryStatus, MailDelivery, SenderAuthentication,
++};
+ use http_proto::*;
+ use hyper::StatusCode;
+ use mail_auth::common::cache::NoCache;
+@@ -176,7 +178,7 @@ impl FormHandler for Server {
+             for result in self
+                 .deliver_message(IngestMessage {
+                     sender_address: from_email,
+-                    sender_authenticated: false,
++                    sender_authentication: SenderAuthentication::Unauthenticated,
+                     recipients: form
+                         .rcpt_to
+                         .iter()
+diff --git a/crates/smtp/src/outbound/local.rs b/crates/smtp/src/outbound/local.rs
+index bd38fc62..2abd62f2 100644
+--- a/crates/smtp/src/outbound/local.rs
++++ b/crates/smtp/src/outbound/local.rs
+@@ -16,7 +16,9 @@ use crate::{
+     },
+ };
+ use common::Server;
+-use email::message::delivery::{IngestMessage, IngestRecipient, LocalDeliveryStatus, MailDelivery};
++use email::message::delivery::{
++    IngestMessage, IngestRecipient, LocalDeliveryStatus, MailDelivery, SenderAuthentication,
++};
+ use smtp_proto::Response;
+ use trc::SieveEvent;
+ 
+@@ -45,9 +47,13 @@ impl MessageWrapper {
+         let delivery_result = server
+             .deliver_message(IngestMessage {
+                 sender_address: self.message.return_path.to_string(),
+-                sender_authenticated: self.message.flags
+-                    & (FROM_UNAUTHENTICATED_DMARC | FROM_AUTHENTICATED)
+-                    != 0,
++                sender_authentication: if self.message.flags & FROM_AUTHENTICATED != 0 {
++                    SenderAuthentication::Submission
++                } else if self.message.flags & FROM_UNAUTHENTICATED_DMARC != 0 {
++                    SenderAuthentication::DmarcPass
++                } else {
++                    SenderAuthentication::Unauthenticated
++                },
+                 recipients,
+                 message_blob: self.message.blob_hash.clone(),
+                 message_size: self.message.size,

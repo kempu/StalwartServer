@@ -1,0 +1,294 @@
+From f5336f191974109adfd3b3e2e4f68fe140da398d Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:47:44 +0200
+Subject: [PATCH] dav: a refused PUT and a report show only what may be read
+
+A conditional PUT that fails returns the current item when the client
+asks for it (Prefer: return=representation). Only the right to write was
+checked by then, so someone who may write a calendar, address book or
+file and not read it got the content by asking for a write that cannot
+succeed. The item is now returned to someone who may read it and has the
+permission a GET needs; everyone else gets the 412 alone. The same
+answer for a folder, which has no content, ended the request's task.
+
+The acl-principal-prop-set, sync-collection, expand-property and
+principal-match reports list a collection, or the people it is shared
+with, and did not ask for the permission a PROPFIND of it needs, so a
+credential that was denied PROPFIND got the answer from them. All of
+them ask for it now, in one place.
+
+This is upstream's fix from v1.2.2 and v1.3.0, adapted to 0.16.27.
+
+Measured by the access harness.
+---
+ crates/dav/src/calendar/update.rs    | 10 +++++++++-
+ crates/dav/src/card/update.rs        | 10 +++++++++-
+ crates/dav/src/common/acl.rs         |  4 +++-
+ crates/dav/src/common/mod.rs         | 21 +++++++++++++++++++++
+ crates/dav/src/common/propfind.rs    | 27 ++++++---------------------
+ crates/dav/src/file/update.rs        | 16 ++++++++++++++--
+ crates/dav/src/principal/matching.rs |  3 ++-
+ crates/dav/src/request.rs            |  3 +++
+ 8 files changed, 67 insertions(+), 27 deletions(-)
+
+diff --git a/crates/dav/src/calendar/update.rs b/crates/dav/src/calendar/update.rs
+index e6a6dd85..444c82e3 100644
+--- a/crates/dav/src/calendar/update.rs
++++ b/crates/dav/src/calendar/update.rs
+@@ -36,6 +36,7 @@ use groupware::{
+ };
+ use http_proto::HttpResponse;
+ use hyper::StatusCode;
++use registry::schema::enums::Permission;
+ use std::collections::HashSet;
+ use store::write::{BatchBuilder, now};
+ use store::{
+@@ -169,7 +170,14 @@ impl CalendarUpdateRequestHandler for Server {
+             {
+                 Ok(_) => {}
+                 Err(DavError::Code(StatusCode::PRECONDITION_FAILED))
+-                    if headers.ret == Return::Representation =>
++                    if headers.ret == Return::Representation
++                        && access_token.has_permission(Permission::DavCalGet)
++                        && (access_token.is_member(account_id)
++                            || resources.has_access_to_container(
++                                access_token,
++                                parent_id,
++                                Acl::ReadItems,
++                            )) =>
+                 {
+                     return Ok(HttpResponse::new(StatusCode::PRECONDITION_FAILED)
+                         .with_content_type("text/calendar; charset=utf-8")
+diff --git a/crates/dav/src/card/update.rs b/crates/dav/src/card/update.rs
+index 0bb0c6fb..941d58ec 100644
+--- a/crates/dav/src/card/update.rs
++++ b/crates/dav/src/card/update.rs
+@@ -24,6 +24,7 @@ use dav_proto::{
+ use groupware::{cache::GroupwareCache, contact::ContactCard};
+ use http_proto::HttpResponse;
+ use hyper::StatusCode;
++use registry::schema::enums::Permission;
+ use store::write::BatchBuilder;
+ use store::{
+     ValueKey,
+@@ -151,7 +152,14 @@ impl CardUpdateRequestHandler for Server {
+             {
+                 Ok(_) => {}
+                 Err(DavError::Code(StatusCode::PRECONDITION_FAILED))
+-                    if headers.ret == Return::Representation =>
++                    if headers.ret == Return::Representation
++                        && access_token.has_permission(Permission::DavCardGet)
++                        && (access_token.is_member(account_id)
++                            || resources.has_access_to_container(
++                                access_token,
++                                parent_id,
++                                Acl::ReadItems,
++                            )) =>
+                 {
+                     let mut vcard = String::with_capacity(128);
+                     let _ = card.inner.card.write_to(
+diff --git a/crates/dav/src/common/acl.rs b/crates/dav/src/common/acl.rs
+index b3a5c796..1895030c 100644
+--- a/crates/dav/src/common/acl.rs
++++ b/crates/dav/src/common/acl.rs
+@@ -6,7 +6,8 @@
+ 
+ use super::ArchivedResource;
+ use crate::{
+-    DavError, DavErrorCondition, DavResourceName, common::uri::DavUriResource,
++    DavError, DavErrorCondition, DavResourceName,
++    common::{assert_propfind_permission, uri::DavUriResource},
+     principal::propfind::PrincipalPropFind,
+ };
+ use common::{DavResources, Server, auth::AccessToken, sharing::EffectiveAcl};
+@@ -221,6 +222,7 @@ impl DavAclHandler for Server {
+         ) {
+             return Err(DavError::Code(StatusCode::FORBIDDEN));
+         }
++        assert_propfind_permission(access_token, uri.collection)?;
+ 
+         let archive = self
+             .store()
+diff --git a/crates/dav/src/common/mod.rs b/crates/dav/src/common/mod.rs
+index ecc32fc6..b9ec59da 100644
+--- a/crates/dav/src/common/mod.rs
++++ b/crates/dav/src/common/mod.rs
+@@ -8,6 +8,7 @@ use calcard::{
+     icalendar::{ICalendarComponentType, ICalendarParameterName, ICalendarProperty},
+     vcard::{VCardParameterName, VCardVersion},
+ };
++use common::auth::AccessToken;
+ use dav_proto::{
+     Depth, RequestHeaders, Return,
+     schema::{
+@@ -27,7 +28,9 @@ use groupware::{
+     contact::{AddressBook, ArchivedAddressBook, ArchivedContactCard, ContactCard},
+     file::{ArchivedFileNode, FileNode},
+ };
++use hyper::StatusCode;
+ use propfind::PropFindItem;
++use registry::schema::enums::Permission;
+ use rkyv::vec::ArchivedVec;
+ use store::write::{AlignedBytes, Archive, BatchBuilder, Operation, ValueClass, ValueOp};
+ use types::{
+@@ -41,6 +44,24 @@ pub mod lock;
+ pub mod propfind;
+ pub mod uri;
+ 
++// Listing a collection, or who it is shared with, takes the same permission whichever method
++// or report asks for it.
++pub(crate) fn assert_propfind_permission(
++    access_token: &AccessToken,
++    collection: Collection,
++) -> crate::Result<()> {
++    let permission = match collection {
++        Collection::FileNode => Permission::DavFilePropFind,
++        Collection::Calendar
++        | Collection::CalendarEvent
++        | Collection::CalendarEventNotification => Permission::DavCalPropFind,
++        Collection::AddressBook | Collection::ContactCard => Permission::DavCardPropFind,
++        _ => return Err(crate::DavError::Code(StatusCode::FORBIDDEN)),
++    };
++    access_token.enforce_permission(permission)?;
++    Ok(())
++}
++
+ #[derive(Debug)]
+ pub(crate) struct DavQuery<'x> {
+     pub uri: &'x str,
+diff --git a/crates/dav/src/common/propfind.rs b/crates/dav/src/common/propfind.rs
+index 5845cce8..9a409771 100644
+--- a/crates/dav/src/common/propfind.rs
++++ b/crates/dav/src/common/propfind.rs
+@@ -20,7 +20,10 @@ use crate::{
+         CARD_CONTAINER_PROPS, CARD_ITEM_PROPS,
+         query::{serialize_vcard_with_props, vcard_query},
+     },
+-    common::{DavQueryResource, acl::current_user_privilege_set, uri::DavUriResource},
++    common::{
++        DavQueryResource, acl::current_user_privilege_set, assert_propfind_permission,
++        uri::DavUriResource,
++    },
+     file::{FILE_CONTAINER_PROPS, FILE_ITEM_PROPS},
+     principal::{
+         CurrentUserPrincipal,
+@@ -163,16 +166,7 @@ impl PropFindRequestHandler for Server {
+                 | Collection::AddressBook
+                 | Collection::CalendarEventNotification => {
+                     // Validate permissions
+-                    access_token.enforce_permission(match resource.collection {
+-                        Collection::FileNode => Permission::DavFilePropFind,
+-                        Collection::Calendar
+-                        | Collection::CalendarEvent
+-                        | Collection::CalendarEventNotification => Permission::DavCalPropFind,
+-                        Collection::AddressBook | Collection::ContactCard => {
+-                            Permission::DavCardPropFind
+-                        }
+-                        _ => unreachable!(),
+-                    })?;
++                    assert_propfind_permission(access_token, resource.collection)?;
+ 
+                     self.handle_dav_query(
+                         access_token,
+@@ -239,16 +233,7 @@ impl PropFindRequestHandler for Server {
+             if return_children {
+                 let ids = if !matches!(resource.collection, Collection::Principal) {
+                     // Validate permissions
+-                    access_token.enforce_permission(match resource.collection {
+-                        Collection::FileNode => Permission::DavFilePropFind,
+-                        Collection::Calendar
+-                        | Collection::CalendarEvent
+-                        | Collection::CalendarEventNotification => Permission::DavCalPropFind,
+-                        Collection::AddressBook | Collection::ContactCard => {
+-                            Permission::DavCardPropFind
+-                        }
+-                        _ => unreachable!(),
+-                    })?;
++                    assert_propfind_permission(access_token, resource.collection)?;
+                     RoaringBitmap::from_iter(
+                         access_token.all_ids_by_collection(resource.collection),
+                     )
+diff --git a/crates/dav/src/file/update.rs b/crates/dav/src/file/update.rs
+index 85fffe97..aa5b82aa 100644
+--- a/crates/dav/src/file/update.rs
++++ b/crates/dav/src/file/update.rs
+@@ -24,6 +24,7 @@ use groupware::{
+ };
+ use http_proto::HttpResponse;
+ use hyper::StatusCode;
++use registry::schema::enums::Permission;
+ use store::write::{BatchBuilder, now};
+ use store::{
+     ValueKey,
+@@ -126,9 +127,20 @@ impl FileUpdateRequestHandler for Server {
+             {
+                 Ok(_) => {}
+                 Err(DavError::Code(StatusCode::PRECONDITION_FAILED))
+-                    if headers.ret == Return::Representation =>
++                    if headers.ret == Return::Representation
++                        && access_token.has_permission(Permission::DavFileGet)
++                        && (access_token.is_member(account_id)
++                            || node
++                                .inner
++                                .acls
++                                .effective_acl(access_token)
++                                .contains(Acl::Read)) =>
+                 {
+-                    let file = node.inner.file.as_ref().unwrap();
++                    let file = node
++                        .inner
++                        .file
++                        .as_ref()
++                        .ok_or(DavError::Code(StatusCode::PRECONDITION_FAILED))?;
+                     let contents = self
+                         .blob_store()
+                         .get_blob(file.blob_hash.0.as_slice(), 0..usize::MAX)
+diff --git a/crates/dav/src/principal/matching.rs b/crates/dav/src/principal/matching.rs
+index ce2e8a3c..7bdc8fac 100644
+--- a/crates/dav/src/principal/matching.rs
++++ b/crates/dav/src/principal/matching.rs
+@@ -8,7 +8,7 @@ use super::propfind::PrincipalPropFind;
+ use crate::{
+     DavError,
+     common::{
+-        DavQuery, DavQueryResource,
++        DavQuery, DavQueryResource, assert_propfind_permission,
+         propfind::PropFindRequestHandler,
+         uri::{DavUriResource, UriResource},
+     },
+@@ -53,6 +53,7 @@ impl PrincipalMatching for Server {
+                         .push(DavProperty::WebDav(WebDavProperty::Owner));
+                 }
+                 if let Some(account_id) = resource.account_id {
++                    assert_propfind_permission(access_token, resource.collection)?;
+                     return self
+                         .handle_dav_query(
+                             access_token,
+diff --git a/crates/dav/src/request.rs b/crates/dav/src/request.rs
+index 2aaa3cbb..87fc8ba5 100644
+--- a/crates/dav/src/request.rs
++++ b/crates/dav/src/request.rs
+@@ -22,6 +22,7 @@ use crate::{
+     common::{
+         DavQuery,
+         acl::DavAclHandler,
++        assert_propfind_permission,
+         lock::{LockRequest, LockRequestHandler},
+         propfind::PropFindRequestHandler,
+         uri::DavUriResource,
+@@ -165,6 +166,7 @@ impl DavRequestDispatcher for Server {
+                         | DavResourceName::Cal
+                         | DavResourceName::File
+                         | DavResourceName::Scheduling => {
++                            assert_propfind_permission(&access_token, uri.collection)?;
+                             self.handle_dav_query(
+                                 &access_token,
+                                 DavQuery::changes(uri, sync_collection, headers),
+@@ -313,6 +315,7 @@ impl DavRequestDispatcher for Server {
+ 
+                     match resource {
+                         DavResourceName::Card | DavResourceName::Cal | DavResourceName::File => {
++                            assert_propfind_permission(&access_token, uri.collection)?;
+                             self.handle_dav_query(
+                                 &access_token,
+                                 DavQuery::expand(uri, report, headers),

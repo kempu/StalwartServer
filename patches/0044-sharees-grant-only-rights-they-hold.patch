@@ -1,0 +1,534 @@
+From bf39e716d8d737b3135cbbf1679ed77d40c8dc34 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:53:51 +0200
+Subject: [PATCH] sharing: a sharee grants only the rights they hold
+
+Someone a collection is shared with may have the right to share it on.
+That right was the only one asked for, so they could grant any other, to
+anyone and to themselves: from reading a mailbox to deleting it.
+
+A sharee's grants are now compared with what they hold themselves, for
+mailboxes, calendars, address books and files over JMAP, for the WebDAV
+ACL method, and for IMAP SETACL. What a person already has is not
+granted again by sending it along unchanged, and taking a right away is
+no grant. Reading events includes seeing when someone is busy, and
+changing any event includes the narrower ways of changing one. A new
+folder or file is shared with the rights held on the folder it is made
+in. The owner, a member of the account and an administrator are not
+asked.
+
+JMAP answers forbidden, WebDAV no-ace-conflict, IMAP NO [NOPERM].
+
+This is upstream's fix from its 0.16 branch, which covers mailboxes, and
+the same check everywhere else a grant is written.
+
+Tests: cargo test -p common --lib sharing
+Measured by the access harness.
+---
+ crates/common/src/sharing/mod.rs   | 71 ++++++++++++++++++++++++++++++
+ crates/dav/src/common/acl.rs       | 18 +++++++-
+ crates/imap/src/op/acl.rs          | 19 +++++++-
+ crates/jmap/src/addressbook/set.rs | 16 +++++--
+ crates/jmap/src/api/acl.rs         | 18 +++++++-
+ crates/jmap/src/calendar/set.rs    | 19 ++++++--
+ crates/jmap/src/file/copy.rs       | 33 ++++++++------
+ crates/jmap/src/file/set.rs        | 62 ++++++++++++++------------
+ crates/jmap/src/mailbox/set.rs     | 26 ++++++++++-
+ 9 files changed, 230 insertions(+), 52 deletions(-)
+
+diff --git a/crates/common/src/sharing/mod.rs b/crates/common/src/sharing/mod.rs
+index 7a8b0b55..64349cc0 100644
+--- a/crates/common/src/sharing/mod.rs
++++ b/crates/common/src/sharing/mod.rs
+@@ -49,3 +49,74 @@ impl EffectiveAcl for ArchivedVec<ArchivedAclGrant> {
+         acl
+     }
+ }
++
++/// Whether `grants` hands out a right that the account sharing, itself only a sharee holding
++/// `held`, does not have. What a grantee already has in `current` is not handed out again.
++pub fn grants_rights_not_held(
++    mut held: Bitmap<Acl>,
++    current: &[AclGrant],
++    grants: &[AclGrant],
++) -> bool {
++    // Rights which only name a part of what another one already allows
++    if held.contains(Acl::ReadItems) {
++        held.insert(Acl::SchedulingReadFreeBusy);
++    }
++    if held.contains(Acl::ModifyItems) {
++        held.insert_many([
++            Acl::ModifyItemsOwn,
++            Acl::ModifyPrivateProperties,
++            Acl::ModifyRSVP,
++        ]);
++    }
++
++    let held = held.into_inner();
++    grants.iter().any(|grant| {
++        let current = current
++            .iter()
++            .filter(|current| current.account_id == grant.account_id)
++            .fold(0, |acl, current| acl | current.grants.into_inner());
++        grant.grants.into_inner() & !(held | current) != 0
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn grant(account_id: u32, acls: &[Acl]) -> AclGrant {
++        AclGrant {
++            account_id,
++            grants: Bitmap::from_iter(acls.iter().copied()),
++        }
++    }
++
++    #[test]
++    fn a_sharee_grants_only_what_it_holds() {
++        let held = Bitmap::from_iter([Acl::Read, Acl::ReadItems, Acl::Share]);
++        let current = [
++            grant(1, &[Acl::Read, Acl::ReadItems, Acl::Share]),
++            grant(2, &[Acl::Read, Acl::Delete]),
++        ];
++
++        // Passing on what it holds, taking rights away, and leaving another grant as it is
++        for allowed in [
++            vec![grant(3, &[Acl::Read, Acl::ReadItems])],
++            vec![grant(3, &[Acl::SchedulingReadFreeBusy])],
++            vec![grant(1, &[Acl::Read])],
++            vec![grant(2, &[Acl::Read, Acl::Delete, Acl::ReadItems])],
++            vec![],
++        ] {
++            assert!(!grants_rights_not_held(held, &current, &allowed));
++        }
++
++        // More for itself, for a new grantee, and for one that already has something
++        for refused in [
++            grant(1, &[Acl::Read, Acl::ReadItems, Acl::Share, Acl::Delete]),
++            grant(3, &[Acl::Read, Acl::Delete]),
++            grant(2, &[Acl::Read, Acl::Delete, Acl::Modify]),
++            grant(3, &[Acl::ModifyItemsOwn]),
++        ] {
++            assert!(grants_rights_not_held(held, &current, &[refused]));
++        }
++    }
++}
+diff --git a/crates/dav/src/common/acl.rs b/crates/dav/src/common/acl.rs
+index 1895030c..865518c1 100644
+--- a/crates/dav/src/common/acl.rs
++++ b/crates/dav/src/common/acl.rs
+@@ -10,7 +10,11 @@ use crate::{
+     common::{assert_propfind_permission, uri::DavUriResource},
+     principal::propfind::PrincipalPropFind,
+ };
+-use common::{DavResources, Server, auth::AccessToken, sharing::EffectiveAcl};
++use common::{
++    DavResources, Server,
++    auth::AccessToken,
++    sharing::{EffectiveAcl, grants_rights_not_held},
++};
+ use dav_proto::{
+     RequestHeaders,
+     schema::{
+@@ -137,6 +141,18 @@ impl DavAclHandler for Server {
+         let grants = self
+             .validate_and_map_aces(access_token, request, collection)
+             .await?;
++        if !access_token.is_member(account_id)
++            && grants_rights_not_held(
++                acls.effective_acl(access_token),
++                &acls.iter().map(AclGrant::from).collect::<Vec<_>>(),
++                &grants,
++            )
++        {
++            return Err(DavError::Condition(DavErrorCondition::new(
++                StatusCode::FORBIDDEN,
++                BaseCondition::NoAceConflict,
++            )));
++        }
+ 
+         if grants.len() != acls.len() || acls.iter().zip(grants.iter()).any(|(a, b)| a != b) {
+             // Refresh ACLs
+diff --git a/crates/imap/src/op/acl.rs b/crates/imap/src/op/acl.rs
+index 644e6a46..fdec2504 100644
+--- a/crates/imap/src/op/acl.rs
++++ b/crates/imap/src/op/acl.rs
+@@ -10,7 +10,10 @@ use crate::{
+     spawn_op,
+ };
+ use common::{
+-    auth::AccessToken, ipc::CacheInvalidation, network::SessionStream, sharing::EffectiveAcl,
++    auth::AccessToken,
++    ipc::CacheInvalidation,
++    network::SessionStream,
++    sharing::{EffectiveAcl, grants_rights_not_held},
+     storage::index::ObjectIndexBuilder,
+ };
+ use compact_str::ToCompactString;
+@@ -349,6 +352,20 @@ impl<T: SessionStream> Session<T> {
+                 }
+             }
+ 
++            if !access_token.is_member(mailbox_id.account_id)
++                && grants_rights_not_held(
++                    current_mailbox.inner.acls.effective_acl(&access_token),
++                    &current_mailbox.inner.acls,
++                    &mailbox.acls,
++                )
++            {
++                return Err(trc::ImapEvent::Error
++                    .into_err()
++                    .details("You cannot grant rights that you do not have yourself.")
++                    .code(ResponseCode::NoPerm)
++                    .id(arguments.tag.to_string()));
++            }
++
+             if mailbox.acls.len() > data.server.core.groupware.max_shares_per_item {
+                 return Err(trc::ImapEvent::Error
+                     .into_err()
+diff --git a/crates/jmap/src/addressbook/set.rs b/crates/jmap/src/addressbook/set.rs
+index dff670a0..c6165ebb 100644
+--- a/crates/jmap/src/addressbook/set.rs
++++ b/crates/jmap/src/addressbook/set.rs
+@@ -29,7 +29,7 @@ use store::{
+ };
+ use trc::AddContext;
+ use types::{
+-    acl::Acl,
++    acl::{Acl, AclGrant},
+     collection::{Collection, SyncCollection},
+     field::PrincipalField,
+     id::Id,
+@@ -101,7 +101,10 @@ impl AddressBookSet for Server {
+ 
+             // Validate ACLs
+             if !address_book.acls.is_empty() {
+-                if let Err(err) = self.acl_validate(access_token, &address_book.acls).await {
++                if let Err(err) = self
++                    .acl_validate(access_token, None, &[], &address_book.acls)
++                    .await
++                {
+                     response.not_created.append(id, err.into());
+                     continue 'create;
+                 }
+@@ -230,8 +233,15 @@ impl AddressBookSet for Server {
+                 }
+             }
+             if has_acl_changes {
++                let current = address_book
++                    .inner
++                    .acls
++                    .iter()
++                    .map(AclGrant::from)
++                    .collect::<Vec<_>>();
++                let held = is_shared.then(|| current.effective_acl(access_token));
+                 if let Err(err) = self
+-                    .acl_validate(access_token, &new_address_book.acls)
++                    .acl_validate(access_token, held, &current, &new_address_book.acls)
+                     .await
+                 {
+                     response.not_updated.append(id, err.into());
+diff --git a/crates/jmap/src/api/acl.rs b/crates/jmap/src/api/acl.rs
+index d131f942..f7fb4e36 100644
+--- a/crates/jmap/src/api/acl.rs
++++ b/crates/jmap/src/api/acl.rs
+@@ -4,7 +4,11 @@
+  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+  */
+ 
+-use common::{Server, auth::AccessToken, sharing::EffectiveAcl};
++use common::{
++    Server,
++    auth::AccessToken,
++    sharing::{EffectiveAcl, grants_rights_not_held},
++};
+ use jmap_proto::{
+     error::set::SetError,
+     object::{JmapRight, JmapSharedObject},
+@@ -225,9 +229,12 @@ impl JmapRights {
+ }
+ 
+ pub trait JmapAcl {
++    /// `held` is what the account sharing holds on the item, `None` when it is its owner.
+     fn acl_validate(
+         &self,
+         access_token: &AccessToken,
++        held: Option<Bitmap<Acl>>,
++        current: &[AclGrant],
+         grants: &[AclGrant],
+     ) -> impl Future<Output = Result<(), ShareValidationError>> + Send;
+ }
+@@ -236,14 +243,21 @@ pub enum ShareValidationError {
+     MaxSharesExceeded(usize),
+     InvalidAccountId(Id),
+     LookupFailed,
++    RightNotHeld,
+ }
+ 
+ impl JmapAcl for Server {
+     async fn acl_validate(
+         &self,
+         access_token: &AccessToken,
++        held: Option<Bitmap<Acl>>,
++        current: &[AclGrant],
+         grants: &[AclGrant],
+     ) -> Result<(), ShareValidationError> {
++        if held.is_some_and(|held| grants_rights_not_held(held, current, grants)) {
++            return Err(ShareValidationError::RightNotHeld);
++        }
++
+         if grants.len() > self.core.groupware.max_shares_per_item {
+             return Err(ShareValidationError::MaxSharesExceeded(
+                 self.core.groupware.max_shares_per_item,
+@@ -291,6 +305,8 @@ impl<T: Property> From<ShareValidationError> for SetError<T> {
+             ShareValidationError::LookupFailed => SetError::forbidden().with_description(
+                 "The accounts to share with could not be checked, please try again later.",
+             ),
++            ShareValidationError::RightNotHeld => SetError::forbidden()
++                .with_description("You cannot grant rights that you do not have yourself."),
+         }
+     }
+ }
+diff --git a/crates/jmap/src/calendar/set.rs b/crates/jmap/src/calendar/set.rs
+index 88391f96..0c80eaf6 100644
+--- a/crates/jmap/src/calendar/set.rs
++++ b/crates/jmap/src/calendar/set.rs
+@@ -34,7 +34,7 @@ use store::{
+ };
+ use trc::AddContext;
+ use types::{
+-    acl::Acl,
++    acl::{Acl, AclGrant},
+     collection::{Collection, SyncCollection},
+     field::PrincipalField,
+     id::Id,
+@@ -105,7 +105,10 @@ impl CalendarSet for Server {
+ 
+             // Validate ACLs
+             if !calendar.acls.is_empty() {
+-                if let Err(err) = self.acl_validate(access_token, &calendar.acls).await {
++                if let Err(err) = self
++                    .acl_validate(access_token, None, &[], &calendar.acls)
++                    .await
++                {
+                     response.not_created.append(id, err.into());
+                     continue 'create;
+                 }
+@@ -234,7 +237,17 @@ impl CalendarSet for Server {
+                 }
+             }
+             if has_acl_changes {
+-                if let Err(err) = self.acl_validate(access_token, &new_calendar.acls).await {
++                let current = calendar
++                    .inner
++                    .acls
++                    .iter()
++                    .map(AclGrant::from)
++                    .collect::<Vec<_>>();
++                let held = is_shared.then(|| current.effective_acl(access_token));
++                if let Err(err) = self
++                    .acl_validate(access_token, held, &current, &new_calendar.acls)
++                    .await
++                {
+                     response.not_updated.append(id, err.into());
+                     continue 'update;
+                 }
+diff --git a/crates/jmap/src/file/copy.rs b/crates/jmap/src/file/copy.rs
+index 1ebebc14..7a1c0644 100644
+--- a/crates/jmap/src/file/copy.rs
++++ b/crates/jmap/src/file/copy.rs
+@@ -322,6 +322,7 @@ impl FileNodeCopy for Server {
+             };
+ 
+             // Permission and ACL inheritance for the destination parent
++            let mut parent_acls = Vec::new();
+             if file_node.parent_id > 0 {
+                 let parent_id = file_node.parent_id - 1;
+ 
+@@ -339,19 +340,19 @@ impl FileNodeCopy for Server {
+                     continue 'create;
+                 }
+ 
+-                let parent_acls = created_folders.get(&parent_id).cloned().or_else(|| {
+-                    cache
+-                        .container_resource_by_id(parent_id)
+-                        .and_then(|r| r.acls())
+-                        .map(|a| a.to_vec())
+-                });
++                parent_acls = created_folders
++                    .get(&parent_id)
++                    .cloned()
++                    .or_else(|| {
++                        cache
++                            .container_resource_by_id(parent_id)
++                            .and_then(|r| r.acls())
++                            .map(|a| a.to_vec())
++                    })
++                    .unwrap_or_default();
+                 if !has_acl_changes {
+-                    if let Some(parent_acls) = parent_acls {
+-                        file_node.acls = parent_acls;
+-                    }
+-                } else if is_shared
+-                    && parent_acls
+-                        .is_none_or(|acls| !acls.effective_acl(access_token).contains(Acl::Share))
++                    file_node.acls = parent_acls.clone();
++                } else if is_shared && !parent_acls.effective_acl(access_token).contains(Acl::Share)
+                 {
+                     response.not_created.append(
+                         id,
+@@ -370,7 +371,13 @@ impl FileNodeCopy for Server {
+             }
+ 
+             if !file_node.acls.is_empty() {
+-                if let Err(err) = self.acl_validate(access_token, &file_node.acls).await {
++                // A new item is shared with the rights held on the folder it is created in, and
++                // whoever that folder is shared with keeps what they have there.
++                let held = is_shared.then(|| parent_acls.effective_acl(access_token));
++                if let Err(err) = self
++                    .acl_validate(access_token, held, &parent_acls, &file_node.acls)
++                    .await
++                {
+                     response.not_created.append(id, err.into());
+                     continue 'create;
+                 }
+diff --git a/crates/jmap/src/file/set.rs b/crates/jmap/src/file/set.rs
+index 82be811f..af4d9ba7 100644
+--- a/crates/jmap/src/file/set.rs
++++ b/crates/jmap/src/file/set.rs
+@@ -243,21 +243,22 @@ impl FileNodeSet for Server {
+             };
+ 
+             // Inherit ACLs from parent
++            let mut parent_acls = Vec::new();
+             if file_node.parent_id > 0 {
+                 let parent_id = file_node.parent_id - 1;
+-                let parent_acls = created_folders.get(&parent_id).cloned().or_else(|| {
+-                    cache
+-                        .container_resource_by_id(parent_id)
+-                        .and_then(|r| r.acls())
+-                        .map(|a| a.to_vec())
+-                });
++                parent_acls = created_folders
++                    .get(&parent_id)
++                    .cloned()
++                    .or_else(|| {
++                        cache
++                            .container_resource_by_id(parent_id)
++                            .and_then(|r| r.acls())
++                            .map(|a| a.to_vec())
++                    })
++                    .unwrap_or_default();
+                 if !has_acl_changes {
+-                    if let Some(parent_acls) = parent_acls {
+-                        file_node.acls = parent_acls;
+-                    }
+-                } else if is_shared
+-                    && parent_acls
+-                        .is_none_or(|acls| !acls.effective_acl(access_token).contains(Acl::Share))
++                    file_node.acls = parent_acls.clone();
++                } else if is_shared && !parent_acls.effective_acl(access_token).contains(Acl::Share)
+                 {
+                     response.not_created.append(
+                         id,
+@@ -270,7 +271,13 @@ impl FileNodeSet for Server {
+ 
+             // Validate ACLs
+             if !file_node.acls.is_empty() {
+-                if let Err(err) = self.acl_validate(access_token, &file_node.acls).await {
++                // A new item is shared with the rights held on the folder it is created in, and
++                // whoever that folder is shared with keeps what they have there.
++                let held = is_shared.then(|| parent_acls.effective_acl(access_token));
++                if let Err(err) = self
++                    .acl_validate(access_token, held, &parent_acls, &file_node.acls)
++                    .await
++                {
+                     response.not_created.append(id, err.into());
+                     continue 'create;
+                 }
+@@ -502,24 +509,23 @@ impl FileNodeSet for Server {
+                 }
+             }
+             if has_acl_changes {
+-                if let Err(err) = self.acl_validate(access_token, &new_file_node.acls).await {
++                let current = file_node
++                    .inner
++                    .acls
++                    .iter()
++                    .map(AclGrant::from)
++                    .collect::<Vec<_>>();
++                let held = is_shared.then(|| current.effective_acl(access_token));
++                if let Err(err) = self
++                    .acl_validate(access_token, held, &current, &new_file_node.acls)
++                    .await
++                {
+                     response.not_updated.append(id, err.into());
+                     continue 'update;
+                 }
+-                self.refresh_acls(
+-                    &new_file_node.acls,
+-                    Some(
+-                        file_node
+-                            .inner
+-                            .acls
+-                            .iter()
+-                            .map(AclGrant::from)
+-                            .collect::<Vec<_>>()
+-                            .as_slice(),
+-                    ),
+-                )
+-                .await
+-                .caused_by(trc::location!())?;
++                self.refresh_acls(&new_file_node.acls, Some(&current))
++                    .await
++                    .caused_by(trc::location!())?;
+             }
+ 
+             let final_name = new_file_node.name.clone();
+diff --git a/crates/jmap/src/mailbox/set.rs b/crates/jmap/src/mailbox/set.rs
+index 964b26f6..274ab64d 100644
+--- a/crates/jmap/src/mailbox/set.rs
++++ b/crates/jmap/src/mailbox/set.rs
+@@ -38,7 +38,11 @@ use store::{
+ };
+ use trc::AddContext;
+ use types::{
+-    acl::Acl, collection::Collection, field::MailboxField, id::Id, special_use::SpecialUse,
++    acl::{Acl, AclGrant},
++    collection::Collection,
++    field::MailboxField,
++    id::Id,
++    special_use::SpecialUse,
+ };
+ 
+ pub struct SetContext<'x> {
+@@ -609,8 +613,26 @@ impl MailboxSet for Server {
+         // Refresh ACLs
+         let current = update.map(|(_, current)| current);
+         if has_acl_changes {
++            let current_acls = current
++                .as_ref()
++                .map_or(&[] as &[AclGrant], |current| current.inner.acls.as_slice());
++            // A new folder is shared with the rights held on the folder it is created in
++            let held = ctx.is_shared.then(|| {
++                if current.is_some() {
++                    current_acls.effective_acl(ctx.access_token)
++                } else {
++                    changes
++                        .parent_id
++                        .checked_sub(1)
++                        .and_then(|parent_id| cached_mailboxes.mailbox_by_id(&parent_id))
++                        .map(|parent| parent.acls.as_slice().effective_acl(ctx.access_token))
++                        .unwrap_or_default()
++                }
++            });
+             if !changes.acls.is_empty()
+-                && let Err(err) = self.acl_validate(ctx.access_token, &changes.acls).await
++                && let Err(err) = self
++                    .acl_validate(ctx.access_token, held, current_acls, &changes.acls)
++                    .await
+             {
+                 return Ok(Err(err.into()));
+             }

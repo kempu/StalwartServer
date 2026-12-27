@@ -1,0 +1,111 @@
+From d37a99d17c4a578e9729c23731b3a42e970b6959 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:57:04 +0200
+Subject: [PATCH] oauth: a device sign-in is for clients an administrator
+ registered
+
+The device grant (RFC 8628) took any client id: one from the open
+registration endpoint, or one that was never registered. The person who
+approves it sees a code to type and not who asked, and the client gets a
+token for the whole account, with a refresh token. Sending someone a
+link with the code in it was enough to ask for their mailbox.
+
+Starting one now needs a client that is registered on the server, which
+takes an administrator or an account that was given that permission;
+any other gets unauthorized_client. A client that has a secret must also
+present it to collect the token, as it must for an authorization code.
+
+Measured by the access harness.
+---
+ crates/http/src/auth/oauth/auth.rs         | 18 +++++++++++++++++-
+ crates/http/src/auth/oauth/registration.rs | 17 +++++++++++++++++
+ crates/http/src/auth/oauth/token.rs        |  5 +++++
+ 3 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/crates/http/src/auth/oauth/auth.rs b/crates/http/src/auth/oauth/auth.rs
+index b4120ca5..bc83d01c 100644
+--- a/crates/http/src/auth/oauth/auth.rs
++++ b/crates/http/src/auth/oauth/auth.rs
+@@ -4,7 +4,10 @@
+  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+  */
+ 
+-use super::{DeviceAuthResponse, FormData, MAX_POST_LEN, OAuthCode, PkceCodeChallenge};
++use super::{
++    DeviceAuthResponse, ErrorType, FormData, MAX_POST_LEN, OAuthCode, PkceCodeChallenge,
++    TokenResponse,
++};
+ use crate::auth::oauth::{
+     OAuthStatus, openid::OpenIdHandler, registration::ClientRegistrationHandler,
+ };
+@@ -503,6 +506,19 @@ impl OAuthApiHandler for Server {
+                     .into_err()
+                     .details("Client ID is missing.")
+             })?;
++
++        // Approving a device hands it the whole account, and the person approving sees only the
++        // user code. The grant is therefore for the clients an administrator registered, not for
++        // one that registered itself or did not register at all.
++        if !self.is_client_registered(&client_id).await? {
++            return Ok(JsonResponse::with_status(
++                StatusCode::BAD_REQUEST,
++                TokenResponse::error(ErrorType::UnauthorizedClient),
++            )
++            .no_cache()
++            .into_http_response());
++        }
++
+         let nonce = form_data.remove("nonce");
+         let scope = form_data
+             .remove("scope")
+diff --git a/crates/http/src/auth/oauth/registration.rs b/crates/http/src/auth/oauth/registration.rs
+index c1c56f73..1d3b4f69 100644
+--- a/crates/http/src/auth/oauth/registration.rs
++++ b/crates/http/src/auth/oauth/registration.rs
+@@ -51,6 +51,11 @@ pub trait ClientRegistrationHandler: Sync + Send {
+         account_id: u32,
+     ) -> impl Future<Output = trc::Result<Option<ErrorType>>> + Send;
+ 
++    fn is_client_registered(
++        &self,
++        client_id: &str,
++    ) -> impl Future<Output = trc::Result<bool>> + Send;
++
+     fn verify_client_secret(
+         &self,
+         client_id: &str,
+@@ -284,6 +289,18 @@ impl ClientRegistrationHandler for Server {
+         }))
+     }
+ 
++    async fn is_client_registered(&self, client_id: &str) -> trc::Result<bool> {
++        self.registry()
++            .primary_key(
++                ObjectType::OAuthClient.into(),
++                Property::ClientId,
++                client_id.as_bytes().to_vec(),
++            )
++            .await
++            .caused_by(trc::location!())
++            .map(|id| id.is_some())
++    }
++
+     async fn verify_client_secret(
+         &self,
+         client_id: &str,
+diff --git a/crates/http/src/auth/oauth/token.rs b/crates/http/src/auth/oauth/token.rs
+index 5b499807..d9344316 100644
+--- a/crates/http/src/auth/oauth/token.rs
++++ b/crates/http/src/auth/oauth/token.rs
+@@ -181,6 +181,11 @@ impl TokenHandler for Server {
+                                     .await?
+                                 {
+                                     TokenResponse::error(error)
++                                } else if let Some(error) = self
++                                    .verify_client_secret(client_id, client_secret_cred.as_deref())
++                                    .await?
++                                {
++                                    TokenResponse::error(error)
+                                 } else {
+                                     // Mark this token as issued
+                                     self.in_memory_store()

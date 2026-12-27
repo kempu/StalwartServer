@@ -21,6 +21,9 @@ attendee adds, and meeting notes written as rich text. `0028` is too: the meetin
 whose calendar does not read where the server writes it. `0027` puts the deployment's own brand,
 Work Suite, on what the server sends and shows in place of the vendor's. `0029` is about whose
 accounts a signed-in person can find, and `0030` about whose replies the spam filter trusts.
+`0040` to `0048` are security fixes about what one person can reach, change or pass on of another's:
+some from upstream's 0.16 branch after 0.16.27, some from its 1.x releases, and `0048` this
+repository's own.
 `0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
 1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
 instead: each is upstream's fix adapted to 0.16.27, and its commit message names the release it
@@ -58,9 +61,18 @@ comes from. Each patch's commit message says what it changes.
 | [`0028`](patches/0028-meeting-link-reaches-every-calendar.patch) | A JMAP client keeps an event's video-call link in `virtualLocations`, which is written as an RFC 7986 `CONFERENCE`, and the scheduling messages carried it as that alone, without the `VALUE=URI` the RFC requires. Google Calendar, Outlook and Apple Calendar read no `CONFERENCE`: a guest on one of them got the invitation, and an event without the link. | Every invitation and update the organizer sends also carries each link as a line of its `DESCRIPTION` (`<label>: <uri>`), after the notes. Where the notes are only a `STYLED-DESCRIPTION`, or there are none, that `DESCRIPTION` is marked `DERIVED` (see `0026`), which this server's own JMAP view ignores, so an attendee here does not get the link twice; a `DESCRIPTION` of the organizer's own gets the links appended. A link already in the notes is not repeated. Every `CONFERENCE` gets `VALUE=URI`. The stored event is unchanged; a cancellation carries no link. |
 | [`0029`](patches/0029-directory-shows-the-own-organisation.patch) | Without tenants, which are an enterprise feature, the server treats the accounts of all the domains it hosts as one directory, and every JMAP, DAV and IMAP lookup answers from it. | A person sees the accounts on their own organisation's domains, and those something is shared with, in either direction. Every other account answers exactly as one that does not exist. An organisation's domains are those of the person's own addresses, of the addresses of the groups they are a member of, and of the other members of those groups, so **an organisation with several domains needs one group that all its people are members of**. An administrator, and any holder of `sysAccountQuery` or `impersonate`, still sees every account, and a tenant's accounts still see their tenant. A share with someone in another organisation keeps working and can be changed or removed, but only an administrator can make a new one. |
 | [`0030`](patches/0030-trusted-reply-needs-authenticated-sender.patch) | A message the spam filter classified as spam stayed in the Inbox, and was kept as a sample of good mail to train the filter with, when it answered something the recipient had sent. Whether it does is read from a Message-ID and a subject in its own headers, which any sender can write. | The sender must be authenticated too, by a DMARC pass or by signing in to submit the message, as was already required of a sender in the recipient's contacts. Any other reply is delivered as the filter classified it, and nothing is learned from it. |
+| [`0040`](patches/0040-push-refuses-internal-destinations.patch) | A push subscription's address was checked as text when the subscription was made. A host name that leads to an address inside the network was accepted, and the server posted to it, so any user could have it send requests to internal services. | A push connects only to a public address, decided on what the name resolves to when the connection is made, and never through a proxy from the environment. `url` is 2.5.9, which no longer recurses without end on a nested `blob:` address (RUSTSEC-2026-0592). (v0.16 branch) |
+| [`0041`](patches/0041-shared-items-need-a-shared-container.patch) | Calendars and their events are numbered apart, and so are address books and contacts. Sharing a calendar also shared whichever event of the account happened to have the calendar's number, in a calendar that was not shared. | An event or contact is shared through the calendar or address book it is in. **Deviates from upstream**, which drops the comparison altogether: a file has grants of its own and is still found by them. |
+| [`0042`](patches/0042-dav-answers-only-what-may-be-read.patch) | A conditional `PUT` refused with 412 returned the current item when asked to (`Prefer: return=representation`), also to someone who may write it and not read it. The `acl-principal-prop-set`, `sync-collection`, `expand-property` and `principal-match` reports listed a collection, or who it is shared with, for a credential without the permission a `PROPFIND` needs. | The item is returned only to someone who may read it, and the reports ask for the permission `PROPFIND` asks for. (v1.2.2, v1.3.0) |
+| [`0043`](patches/0043-dav-multiget-answers-an-item-once.patch) | A multiget returned an item as often as the request repeated its address, so a small request could make the server read and send one large item thousands of times. | An item is answered once. (v1.2.3) |
+| [`0044`](patches/0044-sharees-grant-only-rights-they-hold.patch) | Someone a mailbox, calendar, address book or folder was shared with, with the right to share it on, could grant any right, to themselves too: to write or delete where they may only read. | They grant only what they hold, over JMAP, WebDAV and IMAP. What a person already has is not granted again by leaving it as it is. **Goes further than upstream's 0.16 fix**, which covers mailboxes only. (v0.16 branch) |
+| [`0045`](patches/0045-itip-sender-from-the-envelope.patch) | A calendar message from another local account was believed to come from the address in its `From` header, which is the sender's to write: any user could cancel or change a meeting in a colleague's calendar in the organizer's name. | For mail submitted here the sender is the envelope address, which the server checks against the account. Mail from outside is still judged by its DMARC-checked `From`. (v0.16 branch) |
+| [`0046`](patches/0046-file-folder-rights.patch) | `FileNode/set` did not look at the folder's rights: anyone a folder was shared with, to read only, could create in it and move files into it. A WebDAV copy or move asked for the right to rename the folder instead of the right to add to it, and an overwrite asked for the right to delete the folder replaced and not what was in it. | Creating in a folder, or moving into it, needs the right to add to it, moving out of it the right to remove from it, and an overwrite the right to delete all it replaces. (v0.16 branch, v1.0.0) |
+| [`0047`](patches/0047-recurrence-text-is-bounded.patch) | The recurrence line of a scheduling email listed every hour with every minute of the rule, repeats included, so an invitation with a long rule could make the server write gigabytes. | Each value is listed once and one that cannot occur not at all. (v0.16 branch) |
+| [`0048`](patches/0048-device-grant-registered-clients-only.patch) | A device sign-in was open to any client id: one that had registered itself without signing in, or none that was ever registered. The person approving sees only a code, and the client received a token for the whole account. | Only a client an administrator registered may start one (`unauthorized_client`), and one with a secret must present it to get the token. |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
-reindex once (`0003` to `0028` do not touch the index). The image says which index it writes: the label
+reindex once (`0003` to `0028` and `0040` to `0048` do not touch the index). The image says which index it writes: the label
 `io.github.kempu.stalwart-server.search-index-format` (from `SEARCH_INDEX_FORMAT` in
 `upstream.lock`) changes exactly when the index does, so a deployment can compare it with what
 its database was last reindexed to and reindex only then. The harness's `rollout` mode rehearses
@@ -97,7 +109,14 @@ after the notes, derived unless the organizer wrote one, never twice, and the `C
 `VALUE=URI`). `0027`'s
 templates and pages are checked by `cargo test -p common --lib config::groupware` (the calendar
 email templates still parse and their minified copies match) and by the `http` crate's
-`gzipped_static_pages_are_in_sync` (each served page's `.min.gz` is its `.min`). The others change request handling that only a running server exercises.
+`gzipped_static_pages_are_in_sync` (each served page's `.min.gz` is its `.min`). Of `0040` to `0048`, `0040` carries tests in
+`cargo test -p services` (a name with a private address resolves to nothing) and `-p common` (a
+nested `blob:` address), `0041` and `0044` in `-p common --lib sharing` (which items a shared
+calendar shares; which grants hand out more than is held), `0046` in `-p jmap --lib file::set`
+(which folders may be added to and removed from) and `0047` in
+`-p groupware --lib scheduling::format` (a long rule is listed once). The access harness measures
+all of them but `0040`, which the push harness does, and `0047`. The others change request
+handling that only a running server exercises.
 
 ## Building
 
@@ -172,7 +191,8 @@ fixing (or breaking) something, and says which.
 ### The push harness
 
 ```sh
-harness/run.sh push IMAGE                  # what a push subscription's emailPush filter lets through
+harness/run.sh push stock                  # upstream's image: posts to a private address too
+harness/run.sh push patched IMAGE          # a patched image
 ```
 
 The mail app narrows its push subscription with an `emailPush` filter so that mail a Sieve rule
@@ -181,9 +201,11 @@ push relay wakes on the `EmailPush` object the server then posts. `push` measure
 rests on: without the filter an Archive delivery posts a `StateChange`; the filter can be set on
 a live subscription; with `inMailboxOtherThan` those five folders post nothing while the Inbox
 and a user's own folder each post one `EmailPush`; and with no properties the post is exactly
-`{"@type": "EmailPush", "accountId", "emails": [{}], "state"}`. Mail is delivered over SMTP
-because only the delivery path raises the push. A stand-in for the relay records the posts
-behind a certificate from a CA made for the run. Run it with the image being deployed, and on
+`{"@type": "EmailPush", "accountId", "emails": [{}], "state"}`. It also subscribes
+under a name that leads to a private address, which must get no request at all (`0040`): the
+stand-in for the relay therefore has a public address, on a bridge network of this machine's that
+borrows the subnet of AS112, and a private one. Mail is delivered over SMTP because only the
+delivery path raises the push. The stand-in records the posts behind a certificate from a CA made for the run. Run it with the image being deployed, and on
 every upstream update.
 
 ### The sharing harness
@@ -260,6 +282,24 @@ reply in the partner's name that fails DMARC, a reply from a domain without DMAR
 partner that answers nothing, and the partner's own reply, which passes DMARC. Only the last may stay
 in the Inbox and be learned from. The harness brings its own DNS, so nothing is looked up outside.
 Run it with the image being deployed, and on every upstream update.
+
+### The access harness
+
+```sh
+harness/run.sh access stock                # upstream's image: records what is open
+harness/run.sh access patched IMAGE        # a patched image
+```
+
+`access` measures `0041` to `0046` and `0048` on a running server: each case is something one
+account could do to another's data, and each refusal is paired with the same request succeeding
+for someone who may make it. An event numbered like a shared calendar, and a contact like a
+shared address book; a refused `PUT` that shows
+the item, and reports without the permission to list; an address repeated in a multiget; a person
+who may share on granting more than they hold, for all four kinds over JMAP, over WebDAV and over
+IMAP; a cancellation another account sends in the organizer's name; creating in, moving into and
+copying into a folder; and a device sign-in for a client that registered itself, one nobody
+registered and one an administrator did. Run it with the image being deployed, and on every
+upstream update.
 
 ## Hygiene
 

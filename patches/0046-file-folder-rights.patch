@@ -1,0 +1,198 @@
+From f1b801e1d571acd44ff4a8e4ac8804e15d8c652b Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:55:43 +0200
+Subject: [PATCH] files: creating in, moving into and copying over a folder ask
+ for its rights
+
+FileNode/set checked that a new file or folder has a parent and never
+whether the person may add to it, so anyone a folder was shared with, to
+read only, could create in it and move into it. Creating and moving in
+now need the right to add to the folder, and moving out the right to
+remove from the one it leaves.
+
+A WebDAV COPY or MOVE asked for the right to rename the destination
+folder where it adds to it, and still does for a rename that stays in
+its folder. An overwrite asked for the right to delete the folder it
+replaces but not what is in it, which DELETE does ask for.
+
+This is upstream's fix from its 0.16 branch, and from v1.0.0 for WebDAV,
+adapted to 0.16.27.
+
+Tests: cargo test -p jmap --lib file::set
+Measured by the access harness.
+---
+ crates/dav/src/file/copy_move.rs | 42 ++++++++++++------
+ crates/jmap/src/file/set.rs      | 74 ++++++++++++++++++++++++++++++++
+ 2 files changed, 102 insertions(+), 14 deletions(-)
+
+diff --git a/crates/dav/src/file/copy_move.rs b/crates/dav/src/file/copy_move.rs
+index 0130e4ab..7a79b731 100644
+--- a/crates/dav/src/file/copy_move.rs
++++ b/crates/dav/src/file/copy_move.rs
+@@ -158,21 +158,35 @@ impl FileCopyMoveRequestHandler for Server {
+ 
+         // Validate destination ACLs
+         if let Some(document_id) = destination.document_id {
+-            if let Some(delete_destination) = &delete_destination
+-                && !access_token.is_member(to_account_id)
+-                && !to_resources.has_access_to_container(
+-                    access_token,
+-                    delete_destination.document_id.unwrap(),
+-                    Acl::Delete,
+-                )
+-            {
+-                return Err(DavError::Code(StatusCode::FORBIDDEN));
+-            }
++            if !access_token.is_member(to_account_id) {
++                // Everything an overwrite removes must be the user's to delete
++                if delete_destination.is_some() {
++                    let can_delete =
++                        to_resources.shared_containers(access_token, [Acl::Delete], false);
++                    if to_resources
++                        .subtree(destination_resource_name)
++                        .any(|resource| !can_delete.contains(resource.document_id()))
++                    {
++                        return Err(DavError::Code(StatusCode::FORBIDDEN));
++                    }
++                }
+ 
+-            if !access_token.is_member(to_account_id)
+-                && !to_resources.has_access_to_container(access_token, document_id, Acl::Modify)
+-            {
+-                return Err(DavError::Code(StatusCode::FORBIDDEN));
++                // Only a rename stays in the folder, anything else is added to it
++                let is_rename = is_move
++                    && delete_destination.is_none()
++                    && from_account_id == to_account_id
++                    && from_resource.resource.parent_id == destination.document_id;
++                if !to_resources.has_access_to_container(
++                    access_token,
++                    document_id,
++                    if is_rename {
++                        Acl::Modify
++                    } else {
++                        Acl::AddItems
++                    },
++                ) {
++                    return Err(DavError::Code(StatusCode::FORBIDDEN));
++                }
+             }
+         } else if !access_token.is_member(to_account_id) {
+             return Err(DavError::Code(StatusCode::FORBIDDEN));
+diff --git a/crates/jmap/src/file/set.rs b/crates/jmap/src/file/set.rs
+index af4d9ba7..2a13d9b7 100644
+--- a/crates/jmap/src/file/set.rs
++++ b/crates/jmap/src/file/set.rs
+@@ -27,6 +27,7 @@ use jmap_tools::{JsonPointerItem, Key, Value};
+ use store::{
+     ValueKey,
+     ahash::{AHashMap, AHashSet},
++    roaring::RoaringBitmap,
+     write::{AlignedBytes, Archive, BatchBuilder, now},
+ };
+ use trc::AddContext;
+@@ -72,6 +73,10 @@ impl FileNodeSet for Server {
+             .with_state(cache.assert_state(false, &request.if_in_state)?);
+         let mut will_destroy = response.collect_will_destroy(request.unwrap_destroy());
+         let is_shared = access_token.is_shared(account_id);
++        let can_add_to =
++            is_shared.then(|| cache.shared_containers(access_token, [Acl::AddItems], true));
++        let can_remove_from =
++            is_shared.then(|| cache.shared_containers(access_token, [Acl::RemoveItems], true));
+         let on_destroy_remove_children = request
+             .arguments
+             .on_destroy_remove_children
+@@ -153,6 +158,15 @@ impl FileNodeSet for Server {
+                 response.not_created.append(id, err);
+                 continue 'create;
+             }
++            if !may_add_to_parent(file_node.parent_id, can_add_to.as_ref(), &created_folders) {
++                response.not_created.append(
++                    id,
++                    SetError::forbidden().with_description(
++                        "You are not allowed to create file nodes in this folder.",
++                    ),
++                );
++                continue 'create;
++            }
+ 
+             if file_node.modified == 0 {
+                 file_node.modified = now() as i64;
+@@ -411,6 +425,22 @@ impl FileNodeSet for Server {
+                 response.not_updated.append(id, err);
+                 continue 'update;
+             }
++            let old_parent_id = u32::from(file_node.inner.parent_id);
++            if new_file_node.parent_id != old_parent_id
++                && (!may_add_to_parent(
++                    new_file_node.parent_id,
++                    can_add_to.as_ref(),
++                    &created_folders,
++                ) || !may_remove_from_parent(old_parent_id, can_remove_from.as_ref()))
++            {
++                response.not_updated.append(
++                    id,
++                    SetError::forbidden().with_description(
++                        "You are not allowed to move this file node to the requested folder.",
++                    ),
++                );
++                continue 'update;
++            }
+ 
+             let renamed = match find_sibling_collision(
+                 Some(document_id),
+@@ -909,6 +939,26 @@ pub(super) fn validate_file_node_hierarchy(
+     Ok(())
+ }
+ 
++fn may_add_to_parent(
++    parent_id: u32,
++    can_add_to: Option<&RoaringBitmap>,
++    created_folders: &AHashMap<u32, Vec<AclGrant>>,
++) -> bool {
++    can_add_to.is_none_or(|can_add_to| {
++        parent_id.checked_sub(1).is_some_and(|parent_id| {
++            can_add_to.contains(parent_id) || created_folders.contains_key(&parent_id)
++        })
++    })
++}
++
++fn may_remove_from_parent(parent_id: u32, can_remove_from: Option<&RoaringBitmap>) -> bool {
++    can_remove_from.is_none_or(|can_remove_from| {
++        parent_id
++            .checked_sub(1)
++            .is_some_and(|parent_id| can_remove_from.contains(parent_id))
++    })
++}
++
+ #[derive(Copy, Clone, PartialEq, Eq)]
+ pub(super) enum Collision {
+     None,
+@@ -1035,3 +1085,27 @@ pub(super) fn pick_unique_rename(
+     }
+     unreachable!()
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_sharee_needs_the_folder_rights() {
++        // Folder 3 may be changed, folder 4 was created by the same request
++        let allowed = RoaringBitmap::from_iter([3]);
++        let created = AHashMap::from_iter([(4, vec![])]);
++
++        assert!(may_add_to_parent(3 + 1, Some(&allowed), &created));
++        assert!(may_add_to_parent(4 + 1, Some(&allowed), &created));
++        assert!(!may_add_to_parent(5 + 1, Some(&allowed), &created));
++        assert!(!may_add_to_parent(0, Some(&allowed), &created));
++        assert!(may_remove_from_parent(3 + 1, Some(&allowed)));
++        assert!(!may_remove_from_parent(5 + 1, Some(&allowed)));
++        assert!(!may_remove_from_parent(0, Some(&allowed)));
++
++        // The owner is not asked
++        assert!(may_add_to_parent(0, None, &created));
++        assert!(may_remove_from_parent(5 + 1, None));
++    }
++}

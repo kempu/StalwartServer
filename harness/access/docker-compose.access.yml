@@ -1,0 +1,7 @@
+# The access harness: the search harness with IMAP published to 127.0.0.1, so the probe can
+# share a mailbox the way a mail program does. Layered over ../docker-compose.yml by
+# `run.sh access`. See access_probe.py.
+services:
+  stalwart:
+    ports:
+      - "127.0.0.1:${HARNESS_IMAPS_PORT:-10993}:993"

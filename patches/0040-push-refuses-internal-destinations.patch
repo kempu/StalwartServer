@@ -1,0 +1,207 @@
+From 335be5b5d124cffe6a949b809627ca1d30a382fe Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:39:20 +0200
+Subject: [PATCH] push: requests go to public addresses only
+
+A push subscription names any https address, and the server posts to it.
+The address was checked as text when the subscription was made, which
+says nothing about a host name: one that leads to 127.0.0.1 or to a
+private network was accepted, and any user could have the server send
+requests to services inside the network, one after another by changing
+where the name leads.
+
+The push client now resolves names itself and drops every address that
+is not a public one, at the moment it connects, so a name that changes
+between the check and the request changes nothing. It also ignores a
+proxy from the environment, which would resolve the name on its own.
+
+url is 2.5.9 (with form_urlencoded 1.2.3): Url::origin(), which signs
+a Web Push request, recursed without end on nested blob: addresses and
+ended the process (RUSTSEC-2026-0592). A subscription is refused such an
+address already, so this is the second lock on that door.
+
+This is upstream's fix from its 0.16 branch, adapted to 0.16.27.
+
+Tests: cargo test -p services --lib push_resolver
+       cargo test -p common --lib network::webpush
+---
+ Cargo.lock                                |  8 +--
+ crates/common/src/network/webpush.rs      |  7 ++
+ crates/services/src/state_manager/http.rs | 80 +++++++++++++++++++++--
+ 3 files changed, 86 insertions(+), 9 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3d63e0d5..3ddde571 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2686,9 +2686,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "form_urlencoded"
+-version = "1.2.2"
++version = "1.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
++checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
+ dependencies = [
+  "percent-encoding",
+ ]
+@@ -9364,9 +9364,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "url"
+-version = "2.5.8"
++version = "2.5.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
++checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
+ dependencies = [
+  "form_urlencoded",
+  "idna",
+diff --git a/crates/common/src/network/webpush.rs b/crates/common/src/network/webpush.rs
+index 60df2045..8b3d76b4 100644
+--- a/crates/common/src/network/webpush.rs
++++ b/crates/common/src/network/webpush.rs
+@@ -232,6 +232,13 @@ mod tests {
+         assert!(endpoint_origin("mailto:admin@example.org").is_none());
+     }
+ 
++    #[test]
++    fn endpoint_origin_of_nested_blob_url_does_not_recurse() {
++        // Each "blob:" used to be parsed one stack frame deeper than the last.
++        let endpoint = format!("{}https://push.example.com/", "blob:".repeat(50_000));
++        assert!(endpoint_origin(&endpoint).is_none());
++    }
++
+     #[test]
+     fn authorization_signs_a_verifiable_es256_token() {
+         let key = test_key();
+diff --git a/crates/services/src/state_manager/http.rs b/crates/services/src/state_manager/http.rs
+index 3feca706..a27b5aeb 100644
+--- a/crates/services/src/state_manager/http.rs
++++ b/crates/services/src/state_manager/http.rs
+@@ -11,7 +11,11 @@ use super::{
+ };
+ use crate::state_manager::{PushBatch, PushRegistration};
+ use calcard::jscalendar::JSCalendarDateTime;
+-use common::{Server, ipc::PushNotification, network::webpush::Vapid};
++use common::{
++    Server,
++    ipc::PushNotification,
++    network::{is_global_ip, webpush::Vapid},
++};
+ use email::push::{PushSubscription, Urgency};
+ use jmap_proto::{
+     object::email::{EmailProperty, EmailValue},
+@@ -21,11 +25,15 @@ use jmap_proto::{
+ use jmap_tools::Value;
+ use reqwest::{
+     Client, Url,
++    dns::{Addrs, Name, Resolve, Resolving},
+     header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE},
+     redirect::Policy,
+ };
+-use std::net::IpAddr;
+-use std::time::{Duration, Instant};
++use std::{
++    io,
++    net::{IpAddr, ToSocketAddrs},
++    time::{Duration, Instant},
++};
+ use store::write::now;
+ use tokio::sync::mpsc;
+ use trc::PushSubscriptionEvent;
+@@ -36,6 +44,8 @@ const MAX_ERROR_RESPONSE_LEN: usize = 1024;
+ const MAX_REDIRECTS: usize = 4;
+ const PUSH_OBJECT_OVERHEAD: usize = 128;
+ 
++struct PublicResolver;
++
+ #[derive(Default)]
+ struct EmailPushObject {
+     emails: Vec<Value<'static, EmailProperty, EmailValue>>,
+@@ -255,6 +265,8 @@ async fn post_object(
+ 
+ pub(crate) fn build_push_client() -> Client {
+     utils::http::http_client_builder(cfg!(feature = "test_mode"))
++        .no_proxy()
++        .dns_resolver(PublicResolver)
+         .redirect(Policy::custom(|attempt| match attempt.previous().last() {
+             Some(previous) if is_same_organization(previous, attempt.url()) => {
+                 if attempt.previous().len() > MAX_REDIRECTS {
+@@ -358,6 +370,37 @@ pub(crate) async fn http_request(
+     }
+ }
+ 
++impl Resolve for PublicResolver {
++    fn resolve(&self, name: Name) -> Resolving {
++        Box::pin(async move {
++            let mut addrs =
++                tokio::task::spawn_blocking(move || (name.as_str(), 0).to_socket_addrs())
++                    .await??
++                    .filter(|addr| is_permitted_ip(addr.ip()))
++                    .peekable();
++
++            if addrs.peek().is_some() {
++                Ok(Box::new(addrs) as Addrs)
++            } else {
++                Err(io::Error::new(
++                    io::ErrorKind::PermissionDenied,
++                    "Push destination resolves to a local or reserved IP address",
++                )
++                .into())
++            }
++        })
++    }
++}
++
++fn is_permitted_ip(ip: IpAddr) -> bool {
++    #[cfg(feature = "test_mode")]
++    if ip.is_loopback() {
++        return true;
++    }
++
++    is_global_ip(&ip)
++}
++
+ fn is_same_organization(previous: &Url, next: &Url) -> bool {
+     if previous.scheme() == next.scheme()
+         && let (Some(previous_host), Some(next_host)) = (previous.host_str(), next.host_str())
+@@ -385,8 +428,35 @@ fn is_ip_literal(host: &str) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::is_same_organization;
+-    use reqwest::Url;
++    use super::{PublicResolver, is_same_organization};
++    use reqwest::{
++        Url,
++        dns::{Name, Resolve},
++    };
++    use std::str::FromStr;
++
++    #[test]
++    fn push_resolver_drops_local_addresses() {
++        // Hostnames resolving only to loopback or private addresses must fail to resolve.
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .build()
++            .expect("runtime");
++        let resolves = |host: &str| {
++            let name = Name::from_str(host).expect("name");
++            runtime.block_on(PublicResolver.resolve(name)).is_ok()
++        };
++
++        for host in ["10.0.0.1", "192.168.1.1", "169.254.169.254", "fd00::1"] {
++            assert!(!resolves(host), "expected {host} to be refused");
++        }
++        for host in ["localhost", "127.0.0.1"] {
++            assert_eq!(
++                resolves(host),
++                cfg!(feature = "test_mode"),
++                "unexpected result for {host}"
++            );
++        }
++    }
+ 
+     #[test]
+     fn same_organization_redirects() {

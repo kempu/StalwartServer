@@ -40,6 +40,8 @@ RELEASE="v0.16.27-kempu.8"
 # and VALUE=URI to its CONFERENCE; the stored event and what is indexed are unchanged.
 # Still "1" with 0029 and 0030: they change which accounts a lookup answers for, and which replies
 # the spam filter trusts and learns from.
+# Still "1" with 0040 to 0048: they decide who may read, change, share or sign in, where a push
+# may go, and how a recurrence reads in an email; nothing they touch is indexed.
 SEARCH_INDEX_FORMAT="1"
 
 # Upstream's own image of that release, which the harness measures as the stock baseline.

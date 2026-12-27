@@ -5,8 +5,10 @@
 #   harness/run.sh patched IMAGE                     seed, then expect patched answers
 #   harness/run.sh rollout PATCHED_IMAGE [STOCK]     the production rollout on one database:
 #                                                    stock -> patched over stale rows -> reindex
-#   harness/run.sh push    [IMAGE]                   which deliveries a push subscription's
-#                                                    emailPush filter lets through (push/push_probe.py)
+#   harness/run.sh push EXPECT [IMAGE]               which deliveries a push subscription's emailPush
+#                                                    filter lets through, and that a push goes to a
+#                                                    public address only (push/push_probe.py); EXPECT is
+#                                                    stock or patched
 #   harness/run.sh sharing EXPECT [IMAGE]            whether a person a collection is shared with chooses
 #                                                    its subscription (sharing/sharing_probe.py); EXPECT
 #                                                    is stock or patched
@@ -19,6 +21,9 @@
 #   harness/run.sh replies EXPECT [IMAGE]            which replies the spam filter trusts and learns from
 #                                                    (replies/replies_probe.py); EXPECT is stock or
 #                                                    patched
+#   harness/run.sh access EXPECT [IMAGE]             what a person reaches, changes or passes on beyond
+#                                                    what they were given (access/access_probe.py);
+#                                                    EXPECT is stock or patched
 #
 # IMAGE defaults to UPSTREAM_IMAGE, upstream's own image of the release upstream.lock pins. Every run starts
 # from an empty database and removes it again; the passwords are generated per run and
@@ -44,7 +49,7 @@ if [ "${1:-}" = push ]; then
       -keyout ca.key -out ca.pem 2>/dev/null
     openssl req -newkey rsa:2048 -nodes -subj "/CN=push.harness.test" \
       -keyout push.key -out push.csr 2>/dev/null
-    printf 'subjectAltName=DNS:push.harness.test\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > ext
+    printf 'subjectAltName=DNS:push.harness.test,DNS:push-internal.harness.test\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > ext
     openssl x509 -req -in push.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 \
       -extfile ext -out push.pem 2>/dev/null
     cp ca.pem bundle.pem
@@ -54,7 +59,7 @@ if [ "${1:-}" = push ]; then
   COMPOSE+=(-f push/docker-compose.push.yml)
 fi
 case "${1:-}" in
-  directory | replies) COMPOSE+=(-f "$1/docker-compose.$1.yml") ;;
+  directory | replies | access) COMPOSE+=(-f "$1/docker-compose.$1.yml") ;;
 esac
 
 down() {
@@ -92,8 +97,9 @@ case "${1:-}" in
     python3 probe.py check --expect reindexed
     ;;
   push)
-    up "${2:-$UPSTREAM_IMAGE}"
-    python3 push/push_probe.py
+    expect="${2:?give stock or patched}"
+    up "${3:-$UPSTREAM_IMAGE}"
+    python3 push/push_probe.py "$expect"
     ;;
   sharing)
     expect="${2:?give stock or patched}"
@@ -115,8 +121,13 @@ case "${1:-}" in
     up "${3:-$UPSTREAM_IMAGE}"
     python3 replies/replies_probe.py "$expect"
     ;;
+  access)
+    expect="${2:?give stock or patched}"
+    up "${3:-$UPSTREAM_IMAGE}"
+    python3 access/access_probe.py "$expect"
+    ;;
   *)
-    sed -n '2,25p' "$0" >&2
+    sed -n '2,30p' "$0" >&2
     exit 2
     ;;
 esac

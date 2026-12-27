@@ -1,0 +1,195 @@
+From ee7d5c868e1ac262ac5cad6dca187e98c3628402 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:42:50 +0200
+Subject: [PATCH] sharing: an event is shared through its calendar, not its
+ number
+
+What a shared calendar shares was worked out in two steps: every item
+whose own number is among the shared calendars' numbers, and every item
+in a shared calendar. The two are numbered apart, so the first step
+shared whichever event of the account had the number of the calendar,
+in a calendar that was never shared. Contacts and address books are the
+same.
+
+The first step now applies only to an item with grants of its own. That
+is a file, whose number is its folder's kind of number and which can be
+shared by itself: upstream drops the step altogether, which would stop
+such a file from being downloaded or copied by the person it is shared
+with.
+
+Tests: cargo test -p common --lib sharing::resources
+---
+ crates/common/src/sharing/resources.rs | 156 ++++++++++++++++++++++++-
+ 1 file changed, 155 insertions(+), 1 deletion(-)
+
+diff --git a/crates/common/src/sharing/resources.rs b/crates/common/src/sharing/resources.rs
+index c12fc56c..3fcc8e25 100644
+--- a/crates/common/src/sharing/resources.rs
++++ b/crates/common/src/sharing/resources.rs
+@@ -48,7 +48,13 @@ impl DavResources {
+             let mut document_ids = RoaringBitmap::new();
+ 
+             for resource in &self.resources {
+-                if !resource.is_container() && shared_containers.contains(resource.document_id) {
++                // Only a file is shared on its own. A calendar event or contact has no grants:
++                // its id is counted apart from its container's, so one that equals a shared
++                // container's id says nothing about the item.
++                if !resource.is_container()
++                    && resource.acls().is_some()
++                    && shared_containers.contains(resource.document_id)
++                {
+                     document_ids.insert(resource.document_id);
+                 }
+             }
+@@ -156,3 +162,151 @@ impl DavResources {
+             .any(|r| r.document_id == *id && !r.is_container())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::{
++        DavName, DavPath, DavResource, DavResourceMetadata, DavResources, UpdateLock,
++        auth::{AccessScope, AccessToken, AccessTokenInner, Permissions},
++    };
++    use std::sync::{Arc, atomic::AtomicU64};
++    use tokio::sync::Semaphore;
++    use types::acl::{Acl, AclGrant};
++    use utils::map::bitmap::Bitmap;
++
++    const OWNER: u32 = 1;
++    const SHAREE: u32 = 2;
++
++    fn sharee() -> AccessToken {
++        AccessToken::new_maybe_invalid(Arc::new(AccessTokenInner {
++            account_id: SHAREE,
++            scopes: Box::new([AccessScope::new(Permissions::new(), u32::MAX)]),
++            ..Default::default()
++        }))
++    }
++
++    fn read_grant() -> AclGrant {
++        AclGrant {
++            account_id: SHAREE,
++            grants: Bitmap::from_iter([Acl::Read, Acl::ReadItems]),
++        }
++    }
++
++    fn resources(entries: Vec<(u32, Option<u32>, DavResourceMetadata)>) -> DavResources {
++        let mut result = DavResources {
++            base_path: format!("/dav/{OWNER}"),
++            paths: Default::default(),
++            resources: Vec::new(),
++            item_change_id: 0,
++            container_change_id: 0,
++            highest_change_id: 0,
++            size: 0,
++            update_lock: Arc::new(UpdateLock {
++                semaphore: Semaphore::new(1),
++                revision: AtomicU64::new(0),
++            }),
++        };
++        for (resource_idx, (document_id, parent_id, data)) in entries.into_iter().enumerate() {
++            result.paths.insert(DavPath {
++                path: resource_idx.to_string(),
++                parent_id,
++                hierarchy_seq: 0,
++                resource_idx,
++            });
++            result.resources.push(DavResource { document_id, data });
++        }
++        result
++    }
++
++    fn calendar(is_shared: bool) -> DavResourceMetadata {
++        DavResourceMetadata::Calendar {
++            name: "calendar".to_string(),
++            acls: is_shared.then(read_grant).into_iter().collect(),
++            preferences: Default::default(),
++        }
++    }
++
++    fn address_book(is_shared: bool) -> DavResourceMetadata {
++        DavResourceMetadata::AddressBook {
++            name: "contacts".to_string(),
++            acls: is_shared.then(read_grant).into_iter().collect(),
++        }
++    }
++
++    fn names(parent_id: u32) -> impl Iterator<Item = DavName> {
++        [DavName {
++            name: "item".to_string(),
++            parent_id,
++        }]
++        .into_iter()
++    }
++
++    fn event(parent_id: u32) -> DavResourceMetadata {
++        DavResourceMetadata::CalendarEvent {
++            names: names(parent_id).collect(),
++            start: 0,
++            duration: 0,
++        }
++    }
++
++    fn card(parent_id: u32) -> DavResourceMetadata {
++        DavResourceMetadata::ContactCard {
++            names: names(parent_id).collect(),
++        }
++    }
++
++    fn file(is_folder: bool, is_shared: bool) -> DavResourceMetadata {
++        DavResourceMetadata::File {
++            name: "file".to_string(),
++            size: (!is_folder).then_some(1),
++            parent_id: None,
++            acls: is_shared.then(read_grant).into_iter().collect(),
++        }
++    }
++
++    fn shared_items(resources: &DavResources) -> Vec<u32> {
++        resources
++            .shared_items(&sharee(), [Acl::ReadItems], true)
++            .iter()
++            .collect()
++    }
++
++    #[test]
++    fn an_item_whose_id_equals_a_shared_container_is_not_shared() {
++        // Containers and their items count ids apart. The shared container is 5 and holds 9;
++        // the private one is 6 and holds 5 and 8.
++        for resources in [
++            resources(vec![
++                (5, None, calendar(true)),
++                (6, None, calendar(false)),
++                (9, Some(5), event(5)),
++                (5, Some(6), event(6)),
++                (8, Some(6), event(6)),
++            ]),
++            resources(vec![
++                (5, None, address_book(true)),
++                (6, None, address_book(false)),
++                (9, Some(5), card(5)),
++                (5, Some(6), card(6)),
++                (8, Some(6), card(6)),
++            ]),
++        ] {
++            assert_eq!(shared_items(&resources), [9]);
++        }
++    }
++
++    #[test]
++    fn a_file_shared_on_its_own_is_shared() {
++        // Files and folders count ids together, and each carries its own grants.
++        assert_eq!(
++            shared_items(&resources(vec![
++                (1, None, file(true, false)),
++                (2, Some(1), file(false, true)),
++                (3, Some(1), file(false, false)),
++                (4, None, file(true, true)),
++                (5, Some(4), file(false, false)),
++            ])),
++            [2, 5]
++        );
++    }
++}

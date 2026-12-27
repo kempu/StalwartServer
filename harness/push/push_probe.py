@@ -19,9 +19,13 @@ measured here, never read from source:
      — the relay's wire contract.
   5. emailPush is accepted in a CREATE beside `types`, which is how a new
      registration sends it.
+  6. A subscription whose host name leads to an address inside the network is accepted, as its
+     name says nothing about where it leads, and gets no request at all (patch 0040). Upstream
+     posts to it.
 
 Every negative is paired with a positive seen in the same run: a delivery that posts
-nothing proves nothing on its own. Run through `run.sh push IMAGE`.
+nothing proves nothing on its own. Run through `run.sh push EXPECT [IMAGE]`,
+EXPECT being `stock` or `patched`.
 
 Standard library only, and every name and address in it is invented.
 """
@@ -51,9 +55,17 @@ QUIET = 20
 FAILURES = []
 
 
-def posts():
+INTERNAL = "/push/internal"
+
+
+def recorded():
     with urllib.request.urlopen(CATCHER, timeout=10) as r:
         return json.loads(r.read())
+
+
+def posts():
+    """What the subscriptions under test were posted, without the one of case 6."""
+    return [x for x in recorded() if x["path"] != INTERNAL]
 
 
 def expect(ok, what):
@@ -98,7 +110,7 @@ def where(acc, subject):
     return set(got["mailboxIds"])
 
 
-def main():
+def main(mode):
     p.create_account()
     sess = p.session()
     acc = p.account(sess)
@@ -127,10 +139,16 @@ def main():
                                        "onSuccessActivateScript": "#s"}, "v"])
 
     expires = (datetime.now(timezone.utc) + timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # 6. The same catcher under a name that leads to a private address. Subscribed before the
+    # others: the server posts to one after the other, so by the time those are verified this
+    # one has had its turn, and silence is the refusal and not a slow start.
+    p.call(CORE, ["PushSubscription/set", {"create": {"in": {
+        "deviceClientId": "push-harness-internal", "url": f"https://push-internal.harness.test{INTERNAL}",
+        "types": ["EmailDelivery"], "expires": expires}}}, "i"])
     created = p.call(CORE, ["PushSubscription/set", {"create": {"sub": {
         "deviceClientId": "push-harness", "url": "https://push.harness.test/push/h1",
         "types": ["EmailDelivery"], "expires": expires}}}, "c"])["c"]["created"]["sub"]["id"]
-    p.wait_for("the PushVerification post", lambda: any(x["body"].get("@type") == "PushVerification" for x in posts()), 60)
+    p.wait_for("the PushVerification post", lambda: any(x["body"].get("@type") == "PushVerification" for x in posts()), 180)
     code = next(x["body"]["verificationCode"] for x in posts() if x["body"].get("@type") == "PushVerification")
     p.call(CORE, ["PushSubscription/set", {"update": {created: {"verificationCode": code}}}, "u"])
 
@@ -187,10 +205,16 @@ def main():
            and read.get("emailPush", {}).get(acc, {}).get("filter") == {"inMailboxOtherThan": excluded},
            f"create: emailPush is accepted beside types ({json.dumps(read)})")
 
+    internal = [x["body"].get("@type") for x in recorded() if x["path"] == INTERNAL]
+    expect(bool(internal) is (mode == "stock"),
+           f"a subscription to a name with a private address got {len(internal)} post(s) in the whole run ({internal})")
+
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} push probe(s) failed")
     print("push probe: every case answered as expected")
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2 or sys.argv[1] not in ("stock", "patched"):
+        raise SystemExit(__doc__)
+    main(sys.argv[1])
