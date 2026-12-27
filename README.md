@@ -19,7 +19,8 @@ never log a credential. The seventh is about who may subscribe to a collection s
 are about the scheduling mail the server sends: a copy kept in Sent, an invitation for a guest an
 attendee adds, and meeting notes written as rich text. `0028` is too: the meeting link, for guests
 whose calendar does not read where the server writes it. `0027` puts the deployment's own brand,
-Work Suite, on what the server sends and shows in place of the vendor's.
+Work Suite, on what the server sends and shows in place of the vendor's. `0029` is about whose
+accounts a signed-in person can find.
 `0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
 1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
 instead: each is upstream's fix adapted to 0.16.27, and its commit message names the release it
@@ -55,6 +56,7 @@ comes from. Each patch's commit message says what it changes.
 | [`0026`](patches/0026-rich-text-meeting-notes-reach-guests.patch) | A client that writes an event's notes as rich text (`descriptionContentType: "text/html"`) stores them as an RFC 9073 `STYLED-DESCRIPTION` with no `DESCRIPTION`. The scheduling messages carried that alone, which most mail programs (Gmail, Outlook) do not read, so guests never saw the notes, and the email's Description line was empty. A change to it was not a change at all: an organizer who edited only the notes sent nothing. | A notes edit sends the guests an update (without bumping `SEQUENCE`, as for `DESCRIPTION`). Every invitation, update and cancellation the organizer sends for such an event also carries the notes as a plain-text `DESCRIPTION`, marked `DERIVED`, and the email shows them. The stored event is unchanged; an attendee's own notes stay theirs and send nothing, as before. |
 | [`0027`](patches/0027-work-suite-branding-on-what-the-server-sends.patch) | Without the enterprise feature no logo can be configured, so every scheduling and reminder email carried the vendor's built-in logo, and the RSVP and sign-in pages drew it too. Calendar objects named the vendor in `PRODID`; the reminder footer pointed at a self-service portal this deployment does not have; IMAP, POP3, ManageSieve and SMTP greetings, implementation names, auth realms, the autoconfig provider name and the outbound User-Agent named the vendor. | The Work Suite wordmark (`resources/brand/`, drawn from the deployment's brand source) is the logo in every email and on both pages, in its brand blue; the pages' error boxes keep the red of their error text. `PRODID` is `-//Kempu//Work Suite//EN`. The reminder footer says the email comes from the event's email reminder and that removing the reminder stops it, in every language. The client-facing names say Work Suite, or nothing. The `Received` trace header is unchanged: a client matches its exact text. |
 | [`0028`](patches/0028-meeting-link-reaches-every-calendar.patch) | A JMAP client keeps an event's video-call link in `virtualLocations`, which is written as an RFC 7986 `CONFERENCE`, and the scheduling messages carried it as that alone, without the `VALUE=URI` the RFC requires. Google Calendar, Outlook and Apple Calendar read no `CONFERENCE`: a guest on one of them got the invitation, and an event without the link. | Every invitation and update the organizer sends also carries each link as a line of its `DESCRIPTION` (`<label>: <uri>`), after the notes. Where the notes are only a `STYLED-DESCRIPTION`, or there are none, that `DESCRIPTION` is marked `DERIVED` (see `0026`), which this server's own JMAP view ignores, so an attendee here does not get the link twice; a `DESCRIPTION` of the organizer's own gets the links appended. A link already in the notes is not repeated. Every `CONFERENCE` gets `VALUE=URI`. The stored event is unchanged; a cancellation carries no link. |
+| [`0029`](patches/0029-directory-shows-the-own-organisation.patch) | Without tenants, which are an enterprise feature, the server treats the accounts of all the domains it hosts as one directory, and every JMAP, DAV and IMAP lookup answers from it. | A person sees the accounts on their own organisation's domains, and those something is shared with, in either direction. Every other account answers exactly as one that does not exist. An organisation's domains are those of the person's own addresses, of the addresses of the groups they are a member of, and of the other members of those groups, so **an organisation with several domains needs one group that all its people are members of**. An administrator, and any holder of `sysAccountQuery` or `impersonate`, still sees every account, and a tenant's accounts still see their tenant. A share with someone in another organisation keeps working and can be changed or removed, but only an administrator can make a new one. |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
 reindex once (`0003` to `0028` do not touch the index). The image says which index it writes: the label
@@ -225,6 +227,24 @@ video link and HTML notes: the invitation's `DESCRIPTION` carries the notes and 
 marked `DERIVED`, its `CONFERENCE` has `VALUE=URI`, and the attendee's event holds the link as
 its video link and not again in its notes or locations. Run it with the image being deployed,
 and on every upstream update.
+
+### The directory harness
+
+```sh
+harness/run.sh directory stock             # upstream's image: records the one directory
+harness/run.sh directory patched IMAGE     # a patched image
+```
+
+`directory` measures `0029` with two organisations on one server, one of them on two domains, and
+one person of the other who shares a calendar and an address book with someone of the first. Down
+each path that names an account (Principal/get, Principal/query and its filters,
+Principal/getAvailability, the `shareWith` of each kind of collection, DAV principals, homes,
+listings, search, ACL, multiget, copy and free-busy, IMAP SETACL) it asks about a stranger and about
+an account that does not exist, and compares the two answers; and it asks the same about a
+colleague, a colleague and a shared mailbox on the organisation's other domain, and the person who
+shares, all of whom must be found. It also checks that a share shows neither side the rest of the
+other's organisation, and that an administrator still sees everyone. Run it with the image being
+deployed, and on every upstream update.
 
 ## Hygiene
 

@@ -1,0 +1,7 @@
+# The directory harness: the search harness with IMAP published to 127.0.0.1, so the probe can
+# ask it to share a mailbox too. Layered over ../docker-compose.yml by `run.sh directory`. See
+# directory_probe.py.
+services:
+  stalwart:
+    ports:
+      - "127.0.0.1:${HARNESS_IMAPS_PORT:-18993}:993"

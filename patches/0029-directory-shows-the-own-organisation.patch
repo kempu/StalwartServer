@@ -1,0 +1,720 @@
+From 7e7fa3352d1922a3bc8c5d30ab47298dff3c25fc Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:17:33 +0200
+Subject: [PATCH 29/30] directory: a person sees the accounts of their own
+ organisation, and those they share with
+
+A server without tenants (the Community edition, and this build) has no
+notion of which of its domains belong together: every directory lookup
+considered all of its accounts. Scope the lookups people make to the
+accounts on the domains of their own organisation, plus the accounts
+something is shared with, in either direction.
+
+Which domains form an organisation is read from what an administrator
+assigned: the domains of the caller's own addresses, of the addresses of
+the groups they are a member of, and the home domains of the other
+members of those groups. An organisation with several domains therefore
+needs one group its people are members of; with a single domain nothing
+is needed. A share says nothing about the rest of either organisation,
+so it makes visible only the two accounts it is between. A person who
+may share a collection further also sees whom it is shared with already.
+
+One function decides it (Server::visible_accounts, with
+is_account_visible for an account the caller names), and these ask it:
+
+- Principal/get, Principal/query and Principal/getAvailability;
+- the shareWith of a mailbox, calendar, address book and file node, the
+  DAV ACL method and IMAP SETACL;
+- every DAV path that names an account, the principal collection, the
+  principal-property-search report and the free-busy POST to the outbox.
+
+An account outside it answers as one that does not exist: notFound, "is
+invalid", 404 (or the status a copy or move destination answers), "Invalid
+calendar user", "Account does not exist". Principal/getAvailability
+answers accountNotFound for both, where an id without an account failed
+the whole request before.
+
+A holder of the sysAccountQuery or impersonate permission still sees
+every account, and a tenant's accounts still see that tenant, whatever
+allowDirectoryQueries is set to.
+---
+ crates/common/src/sharing/mod.rs          |   1 +
+ crates/common/src/sharing/visibility.rs   | 182 ++++++++++++++++++++++
+ crates/dav/src/calendar/scheduling.rs     |   4 +
+ crates/dav/src/common/propfind.rs         |  11 +-
+ crates/dav/src/common/uri.rs              |  18 ++-
+ crates/dav/src/principal/propsearch.rs    |   6 +-
+ crates/imap/src/op/acl.rs                 |  32 ++--
+ crates/jmap/src/addressbook/set.rs        |   7 +-
+ crates/jmap/src/api/acl.rs                |  34 +++-
+ crates/jmap/src/calendar/set.rs           |   4 +-
+ crates/jmap/src/file/copy.rs              |   2 +-
+ crates/jmap/src/file/set.rs               |   4 +-
+ crates/jmap/src/mailbox/set.rs            |   2 +-
+ crates/jmap/src/principal/availability.rs |   7 +
+ crates/jmap/src/principal/get.rs          |  16 +-
+ crates/jmap/src/principal/query.rs        |  46 +++---
+ 16 files changed, 309 insertions(+), 67 deletions(-)
+ create mode 100644 crates/common/src/sharing/visibility.rs
+
+diff --git a/crates/common/src/sharing/mod.rs b/crates/common/src/sharing/mod.rs
+index 5f14e14..7a8b0b5 100644
+--- a/crates/common/src/sharing/mod.rs
++++ b/crates/common/src/sharing/mod.rs
+@@ -12,6 +12,7 @@ use utils::map::bitmap::Bitmap;
+ pub mod acl;
+ pub mod notification;
+ pub mod resources;
++pub mod visibility;
+ 
+ pub trait EffectiveAcl {
+     fn effective_acl(&self, access_token: &AccessToken) -> Bitmap<Acl>;
+diff --git a/crates/common/src/sharing/visibility.rs b/crates/common/src/sharing/visibility.rs
+new file mode 100644
+index 0000000..e1ab83c
+--- /dev/null
++++ b/crates/common/src/sharing/visibility.rs
+@@ -0,0 +1,182 @@
++/*
++ * SPDX-License-Identifier: AGPL-3.0-only
++ */
++
++use crate::{Server, auth::AccessToken};
++use ahash::AHashSet;
++use registry::schema::{
++    enums::Permission,
++    prelude::{ObjectType, Property},
++};
++use store::{query::acl::AclQuery, registry::RegistryQuery, roaring::RoaringBitmap};
++use trc::AddContext;
++use types::{acl::Acl, id::Id};
++use utils::map::bitmap::Bitmap;
++
++// Which accounts a caller may see in the directory: look up by address, name or id, list,
++// ask the availability of, or share something with.
++//
++// One server hosts the domains of organisations that have nothing to do with each other, so an
++// account is visible when it is on a domain of the caller's own organisation, or when something
++// is shared between the two. The server has no organisation object; what an administrator
++// assigned says which domains belong together: the domains of the caller's own addresses, of the
++// addresses of the groups they are a member of, and of the other members of those groups.
++//
++// Every other account answers exactly as one that does not exist.
++impl Server {
++    /// Every account the caller may list. An account that is visible only because the caller
++    /// shared something with it is not in it: see [`Server::is_account_visible`].
++    pub async fn visible_accounts(&self, access_token: &AccessToken) -> trc::Result<RoaringBitmap> {
++        // Whoever may list accounts through the management API, or act as any of them, sees all
++        // of them; a tenant is a boundary of its own.
++        if access_token.has_permission(Permission::SysAccountQuery)
++            || access_token.has_permission(Permission::Impersonate)
++            || access_token.tenant_id().is_some()
++        {
++            return self
++                .registry()
++                .query::<RoaringBitmap>(
++                    RegistryQuery::new(ObjectType::Account).with_tenant(access_token.tenant_id()),
++                )
++                .await
++                .caused_by(trc::location!());
++        }
++
++        let mut domain_ids = AHashSet::new();
++        let mut group_members = RoaringBitmap::new();
++        for account_id in access_token.member_ids() {
++            if let Some(account) = self
++                .try_account(account_id)
++                .await
++                .caused_by(trc::location!())?
++            {
++                domain_ids.extend(account.addresses.iter().map(|address| address.domain_id));
++            }
++            if account_id != access_token.account_id() {
++                group_members |= self
++                    .accounts_by(Property::MemberGroupIds, account_id)
++                    .await?;
++            }
++        }
++
++        let mut visible = RoaringBitmap::new();
++        for domain_id in domain_ids {
++            visible |= self.accounts_by(Property::DomainId, domain_id).await?;
++        }
++
++        // Each member left is on a domain not covered yet, so this asks once per domain.
++        group_members -= &visible;
++        while let Some(account_id) = group_members.min() {
++            group_members.remove(account_id);
++            if let Some(domain_id) = self
++                .try_account(account_id)
++                .await
++                .caused_by(trc::location!())?
++                .and_then(|account| account.domain_id())
++            {
++                let on_domain = self.accounts_by(Property::DomainId, domain_id).await?;
++                group_members -= &on_domain;
++                visible |= on_domain;
++            }
++        }
++
++        // Whoever shares something with the caller.
++        for account_id in access_token.all_ids() {
++            if !visible.contains(account_id)
++                && self
++                    .try_account(account_id)
++                    .await
++                    .caused_by(trc::location!())?
++                    .is_some()
++            {
++                visible.insert(account_id);
++            }
++        }
++
++        Ok(visible)
++    }
++
++    /// Whether the caller may see one account they already have the id or address of, given what
++    /// [`Server::visible_accounts`] answered for them.
++    pub async fn is_account_visible(
++        &self,
++        access_token: &AccessToken,
++        visible_accounts: &RoaringBitmap,
++        account_id: u32,
++    ) -> trc::Result<bool> {
++        Ok(visible_accounts.contains(account_id)
++            || self.is_sharee_of(access_token, account_id).await?)
++    }
++
++    /// Whether the caller may see one account. Callers that ask about several fetch
++    /// [`Server::visible_accounts`] once instead.
++    pub async fn can_see_account(
++        &self,
++        access_token: &AccessToken,
++        account_id: u32,
++    ) -> trc::Result<bool> {
++        if access_token.has_account_access(account_id) {
++            return Ok(true);
++        }
++        let visible_accounts = self.visible_accounts(access_token).await?;
++        self.is_account_visible(access_token, &visible_accounts, account_id)
++            .await
++    }
++
++    /// Whether the account holds a share on something of the caller's (or of a group of theirs),
++    /// or on something shared with the caller that they may share further. Both read the
++    /// account's id in `shareWith`.
++    async fn is_sharee_of(&self, access_token: &AccessToken, account_id: u32) -> trc::Result<bool> {
++        let mut held = Vec::new();
++        for item in self
++            .store()
++            .acl_query(AclQuery::HasAccess {
++                grant_account_id: account_id,
++            })
++            .await
++            .caused_by(trc::location!())?
++        {
++            if access_token
++                .member_ids()
++                .any(|member_id| member_id == item.to_account_id)
++            {
++                return Ok(true);
++            }
++            if access_token.has_account_access(item.to_account_id) {
++                held.push(item);
++            }
++        }
++
++        if !held.is_empty() {
++            for grant_account_id in access_token.member_ids() {
++                for item in self
++                    .store()
++                    .acl_query(AclQuery::HasAccess { grant_account_id })
++                    .await
++                    .caused_by(trc::location!())?
++                {
++                    if Bitmap::<Acl>::from(item.permissions).contains(Acl::Share)
++                        && held.iter().any(|other| {
++                            other.to_account_id == item.to_account_id
++                                && other.to_collection == item.to_collection
++                                && other.to_document_id == item.to_document_id
++                        })
++                    {
++                        return Ok(true);
++                    }
++                }
++            }
++        }
++
++        Ok(false)
++    }
++
++    async fn accounts_by(&self, property: Property, id: u32) -> trc::Result<RoaringBitmap> {
++        self.registry()
++            .query::<RoaringBitmap>(
++                RegistryQuery::new(ObjectType::Account).equal(property, Id::from(id).id()),
++            )
++            .await
++            .caused_by(trc::location!())
++    }
++}
+diff --git a/crates/dav/src/calendar/scheduling.rs b/crates/dav/src/calendar/scheduling.rs
+index ffc950a..31b4f0e 100644
+--- a/crates/dav/src/calendar/scheduling.rs
++++ b/crates/dav/src/calendar/scheduling.rs
+@@ -371,6 +371,10 @@ impl CalendarEventNotificationHandler for Server {
+                 .account_id_from_email(&email, true)
+                 .await
+                 .caused_by(trc::location!())?
++                && self
++                    .can_see_account(access_token, account_id)
++                    .await
++                    .caused_by(trc::location!())?
+             {
+                 let resources = self
+                     .fetch_dav_resources(
+diff --git a/crates/dav/src/common/propfind.rs b/crates/dav/src/common/propfind.rs
+index 79dad93..5845cce 100644
+--- a/crates/dav/src/common/propfind.rs
++++ b/crates/dav/src/common/propfind.rs
+@@ -56,11 +56,10 @@ use groupware::{
+ };
+ use http_proto::HttpResponse;
+ use hyper::StatusCode;
+-use registry::schema::{enums::Permission, prelude::ObjectType};
++use registry::schema::enums::Permission;
+ use std::{borrow::Cow, sync::Arc};
+ use store::{
+     ValueKey,
+-    registry::RegistryQuery,
+     write::{AlignedBytes, Archive},
+ };
+ use store::{
+@@ -257,12 +256,8 @@ impl PropFindRequestHandler for Server {
+                     && access_token.has_permission(Permission::DavPrincipalList))
+                     || access_token.has_permission(Permission::SysAccountQuery)
+                 {
+-                    // Return all principals
+-                    self.registry()
+-                        .query::<RoaringBitmap>(
+-                            RegistryQuery::new(ObjectType::Account)
+-                                .with_tenant(access_token.tenant_id()),
+-                        )
++                    // Return all principals the caller may see
++                    self.visible_accounts(access_token)
+                         .await
+                         .caused_by(trc::location!())?
+                 } else {
+diff --git a/crates/dav/src/common/uri.rs b/crates/dav/src/common/uri.rs
+index d1c2f98..52c1190 100644
+--- a/crates/dav/src/common/uri.rs
++++ b/crates/dav/src/common/uri.rs
+@@ -97,11 +97,21 @@ impl DavUriResource for Server {
+                     .ok_or(DavError::Code(error_status))?
+             };
+ 
+-            // Validate access
+-            if resource.collection != Collection::Principal
+-                && !access_token.has_access(account_id, resource.collection)
++            // Validate access. An account the caller may not see answers as one that does not
++            // exist.
++            if resource.collection == Collection::Principal
++                || !access_token.has_access(account_id, resource.collection)
+             {
+-                return Err(DavError::Code(StatusCode::FORBIDDEN));
++                if !self
++                    .can_see_account(access_token, account_id)
++                    .await
++                    .caused_by(trc::location!())?
++                {
++                    return Err(DavError::Code(error_status));
++                }
++                if resource.collection != Collection::Principal {
++                    return Err(DavError::Code(StatusCode::FORBIDDEN));
++                }
+             }
+ 
+             // Obtain remaining path
+diff --git a/crates/dav/src/principal/propsearch.rs b/crates/dav/src/principal/propsearch.rs
+index def9d59..08cd42d 100644
+--- a/crates/dav/src/principal/propsearch.rs
++++ b/crates/dav/src/principal/propsearch.rs
+@@ -54,7 +54,11 @@ impl PrincipalPropSearch for Server {
+                         .text(Property::Text, search_for),
+                 )
+                 .await
+-                .caused_by(trc::location!())?;
++                .caused_by(trc::location!())?
++                & self
++                    .visible_accounts(access_token)
++                    .await
++                    .caused_by(trc::location!())?;
+ 
+             if !ids.is_empty() {
+                 if request.properties.is_empty() {
+diff --git a/crates/imap/src/op/acl.rs b/crates/imap/src/op/acl.rs
+index 8dec273..644e6a4 100644
+--- a/crates/imap/src/op/acl.rs
++++ b/crates/imap/src/op/acl.rs
+@@ -264,7 +264,7 @@ impl<T: SessionStream> Session<T> {
+ 
+         spawn_op!(data, {
+             // Validate mailbox
+-            let (mailbox_id, current_mailbox, _) = data
++            let (mailbox_id, current_mailbox, access_token) = data
+                 .get_acl_mailbox(&arguments, true)
+                 .await
+                 .imap_ctx(&arguments.tag, trc::location!())?;
+@@ -272,19 +272,29 @@ impl<T: SessionStream> Session<T> {
+                 .into_deserialized::<email::mailbox::Mailbox>()
+                 .imap_ctx(&arguments.tag, trc::location!())?;
+ 
+-            // Obtain principal id
+-            let acl_account_id = data
++            // Obtain principal id. An account the caller may not see answers as one that does
++            // not exist.
++            let mut acl_account_id = data
+                 .server
+                 .account_id_from_email(arguments.identifier.as_ref().unwrap(), false)
+                 .await
+-                .imap_ctx(&arguments.tag, trc::location!())?
+-                .ok_or_else(|| {
+-                    trc::ImapEvent::Error
+-                        .into_err()
+-                        .details("Account does not exist")
+-                        .id(arguments.tag.to_string())
+-                        .caused_by(trc::location!())
+-                })?;
++                .imap_ctx(&arguments.tag, trc::location!())?;
++            if let Some(account_id) = acl_account_id
++                && !data
++                    .server
++                    .can_see_account(&access_token, account_id)
++                    .await
++                    .imap_ctx(&arguments.tag, trc::location!())?
++            {
++                acl_account_id = None;
++            }
++            let acl_account_id = acl_account_id.ok_or_else(|| {
++                trc::ImapEvent::Error
++                    .into_err()
++                    .details("Account does not exist")
++                    .id(arguments.tag.to_string())
++                    .caused_by(trc::location!())
++            })?;
+ 
+             // Prepare changes
+             let mut mailbox = current_mailbox.inner.clone();
+diff --git a/crates/jmap/src/addressbook/set.rs b/crates/jmap/src/addressbook/set.rs
+index e906409..dff670a 100644
+--- a/crates/jmap/src/addressbook/set.rs
++++ b/crates/jmap/src/addressbook/set.rs
+@@ -101,7 +101,7 @@ impl AddressBookSet for Server {
+ 
+             // Validate ACLs
+             if !address_book.acls.is_empty() {
+-                if let Err(err) = self.acl_validate(&address_book.acls).await {
++                if let Err(err) = self.acl_validate(access_token, &address_book.acls).await {
+                     response.not_created.append(id, err.into());
+                     continue 'create;
+                 }
+@@ -230,7 +230,10 @@ impl AddressBookSet for Server {
+                 }
+             }
+             if has_acl_changes {
+-                if let Err(err) = self.acl_validate(&new_address_book.acls).await {
++                if let Err(err) = self
++                    .acl_validate(access_token, &new_address_book.acls)
++                    .await
++                {
+                     response.not_updated.append(id, err.into());
+                     continue 'update;
+                 }
+diff --git a/crates/jmap/src/api/acl.rs b/crates/jmap/src/api/acl.rs
+index 2667bf7..d131f94 100644
+--- a/crates/jmap/src/api/acl.rs
++++ b/crates/jmap/src/api/acl.rs
+@@ -10,8 +10,6 @@ use jmap_proto::{
+     object::{JmapRight, JmapSharedObject},
+ };
+ use jmap_tools::{JsonPointerIter, Key, Map, Property, Value};
+-use registry::schema::prelude::ObjectType;
+-use store::{registry::RegistryQuery, roaring::RoaringBitmap};
+ use types::{
+     acl::{Acl, AclGrant},
+     id::Id,
+@@ -229,6 +227,7 @@ impl JmapRights {
+ pub trait JmapAcl {
+     fn acl_validate(
+         &self,
++        access_token: &AccessToken,
+         grants: &[AclGrant],
+     ) -> impl Future<Output = Result<(), ShareValidationError>> + Send;
+ }
+@@ -236,24 +235,33 @@ pub trait JmapAcl {
+ pub enum ShareValidationError {
+     MaxSharesExceeded(usize),
+     InvalidAccountId(Id),
++    LookupFailed,
+ }
+ 
+ impl JmapAcl for Server {
+-    async fn acl_validate(&self, grants: &[AclGrant]) -> Result<(), ShareValidationError> {
++    async fn acl_validate(
++        &self,
++        access_token: &AccessToken,
++        grants: &[AclGrant],
++    ) -> Result<(), ShareValidationError> {
+         if grants.len() > self.core.groupware.max_shares_per_item {
+             return Err(ShareValidationError::MaxSharesExceeded(
+                 self.core.groupware.max_shares_per_item,
+             ));
+         }
+ 
+-        let principal_ids = self
+-            .registry()
+-            .query::<RoaringBitmap>(RegistryQuery::new(ObjectType::Account))
++        // An account the caller may not see answers as one that does not exist.
++        let visible_accounts = self
++            .visible_accounts(access_token)
+             .await
+-            .unwrap_or_default();
++            .map_err(ShareValidationError::lookup_failed)?;
+ 
+         for grant in grants {
+-            if !principal_ids.contains(grant.account_id) {
++            if !self
++                .is_account_visible(access_token, &visible_accounts, grant.account_id)
++                .await
++                .map_err(ShareValidationError::lookup_failed)?
++            {
+                 return Err(ShareValidationError::InvalidAccountId(Id::from(
+                     grant.account_id,
+                 )));
+@@ -264,6 +272,13 @@ impl JmapAcl for Server {
+     }
+ }
+ 
++impl ShareValidationError {
++    fn lookup_failed(err: trc::Error) -> Self {
++        trc::error!(err.caused_by(trc::location!()));
++        ShareValidationError::LookupFailed
++    }
++}
++
+ impl<T: Property> From<ShareValidationError> for SetError<T> {
+     fn from(err: ShareValidationError) -> Self {
+         match err {
+@@ -273,6 +288,9 @@ impl<T: Property> From<ShareValidationError> for SetError<T> {
+                 )),
+             ShareValidationError::InvalidAccountId(id) => SetError::invalid_properties()
+                 .with_description(format!("Account id {id} is invalid.")),
++            ShareValidationError::LookupFailed => SetError::forbidden().with_description(
++                "The accounts to share with could not be checked, please try again later.",
++            ),
+         }
+     }
+ }
+diff --git a/crates/jmap/src/calendar/set.rs b/crates/jmap/src/calendar/set.rs
+index 7a99dc8..88391f9 100644
+--- a/crates/jmap/src/calendar/set.rs
++++ b/crates/jmap/src/calendar/set.rs
+@@ -105,7 +105,7 @@ impl CalendarSet for Server {
+ 
+             // Validate ACLs
+             if !calendar.acls.is_empty() {
+-                if let Err(err) = self.acl_validate(&calendar.acls).await {
++                if let Err(err) = self.acl_validate(access_token, &calendar.acls).await {
+                     response.not_created.append(id, err.into());
+                     continue 'create;
+                 }
+@@ -234,7 +234,7 @@ impl CalendarSet for Server {
+                 }
+             }
+             if has_acl_changes {
+-                if let Err(err) = self.acl_validate(&new_calendar.acls).await {
++                if let Err(err) = self.acl_validate(access_token, &new_calendar.acls).await {
+                     response.not_updated.append(id, err.into());
+                     continue 'update;
+                 }
+diff --git a/crates/jmap/src/file/copy.rs b/crates/jmap/src/file/copy.rs
+index e1dd511..1ebebc1 100644
+--- a/crates/jmap/src/file/copy.rs
++++ b/crates/jmap/src/file/copy.rs
+@@ -370,7 +370,7 @@ impl FileNodeCopy for Server {
+             }
+ 
+             if !file_node.acls.is_empty() {
+-                if let Err(err) = self.acl_validate(&file_node.acls).await {
++                if let Err(err) = self.acl_validate(access_token, &file_node.acls).await {
+                     response.not_created.append(id, err.into());
+                     continue 'create;
+                 }
+diff --git a/crates/jmap/src/file/set.rs b/crates/jmap/src/file/set.rs
+index 0b3d282..82be811 100644
+--- a/crates/jmap/src/file/set.rs
++++ b/crates/jmap/src/file/set.rs
+@@ -270,7 +270,7 @@ impl FileNodeSet for Server {
+ 
+             // Validate ACLs
+             if !file_node.acls.is_empty() {
+-                if let Err(err) = self.acl_validate(&file_node.acls).await {
++                if let Err(err) = self.acl_validate(access_token, &file_node.acls).await {
+                     response.not_created.append(id, err.into());
+                     continue 'create;
+                 }
+@@ -502,7 +502,7 @@ impl FileNodeSet for Server {
+                 }
+             }
+             if has_acl_changes {
+-                if let Err(err) = self.acl_validate(&new_file_node.acls).await {
++                if let Err(err) = self.acl_validate(access_token, &new_file_node.acls).await {
+                     response.not_updated.append(id, err.into());
+                     continue 'update;
+                 }
+diff --git a/crates/jmap/src/mailbox/set.rs b/crates/jmap/src/mailbox/set.rs
+index 270d9de..964b26f 100644
+--- a/crates/jmap/src/mailbox/set.rs
++++ b/crates/jmap/src/mailbox/set.rs
+@@ -610,7 +610,7 @@ impl MailboxSet for Server {
+         let current = update.map(|(_, current)| current);
+         if has_acl_changes {
+             if !changes.acls.is_empty()
+-                && let Err(err) = self.acl_validate(&changes.acls).await
++                && let Err(err) = self.acl_validate(ctx.access_token, &changes.acls).await
+             {
+                 return Ok(Err(err.into()));
+             }
+diff --git a/crates/jmap/src/principal/availability.rs b/crates/jmap/src/principal/availability.rs
+index e24010f..6253d0a 100644
+--- a/crates/jmap/src/principal/availability.rs
++++ b/crates/jmap/src/principal/availability.rs
+@@ -95,6 +95,13 @@ impl PrincipalGetAvailability for Server {
+             end: request.utc_end.timestamp(),
+         };
+         let principal_id = request.id.document_id();
++        if !self
++            .can_see_account(access_token, principal_id)
++            .await
++            .caused_by(trc::location!())?
++        {
++            return Err(trc::JmapEvent::AccountNotFound.into_err());
++        }
+         let principal = self
+             .access_token(principal_id)
+             .await
+diff --git a/crates/jmap/src/principal/get.rs b/crates/jmap/src/principal/get.rs
+index 0071e3d..4f86e74 100644
+--- a/crates/jmap/src/principal/get.rs
++++ b/crates/jmap/src/principal/get.rs
+@@ -12,9 +12,8 @@ use jmap_proto::{
+     types::state::State,
+ };
+ use jmap_tools::{Key, Map, Value};
+-use registry::schema::prelude::{ObjectType, Permission};
++use registry::schema::prelude::Permission;
+ use std::future::Future;
+-use store::{registry::RegistryQuery, roaring::RoaringBitmap};
+ use trc::AddContext;
+ 
+ pub trait PrincipalGet: Sync + Send {
+@@ -48,12 +47,9 @@ impl PrincipalGet for Server {
+             PrincipalProperty::Email,
+         ]);
+ 
+-        // Return all principals
++        // Return all principals the caller may see
+         let principal_ids = self
+-            .registry()
+-            .query::<RoaringBitmap>(
+-                RegistryQuery::new(ObjectType::Account).with_tenant(access_token.tenant_id()),
+-            )
++            .visible_accounts(access_token)
+             .await
+             .caused_by(trc::location!())?;
+ 
+@@ -76,7 +72,11 @@ impl PrincipalGet for Server {
+         for id in ids {
+             // Obtain the principal
+             let document_id = id.document_id();
+-            if !principal_ids.contains(document_id) {
++            if !self
++                .is_account_visible(access_token, &principal_ids, document_id)
++                .await
++                .caused_by(trc::location!())?
++            {
+                 response.push_not_found(id);
+                 continue;
+             };
+diff --git a/crates/jmap/src/principal/query.rs b/crates/jmap/src/principal/query.rs
+index e38de82..33be0f2 100644
+--- a/crates/jmap/src/principal/query.rs
++++ b/crates/jmap/src/principal/query.rs
+@@ -49,11 +49,10 @@ impl PrincipalQuery for Server {
+                 .details("The administrator has disabled directory queries.".to_string()));
+         }
+ 
+-        let principal_ids = self
+-            .registry()
+-            .query::<RoaringBitmap>(
+-                RegistryQuery::new(ObjectType::Account).with_tenant(access_token.tenant_id()),
+-            )
++        // The results are masked with what the caller may see. An account filtered on by its
++        // address or id is added to it when the caller shared something with that account.
++        let mut principal_ids = self
++            .visible_accounts(access_token)
+             .await
+             .caused_by(trc::location!())?;
+ 
+@@ -64,26 +63,35 @@ impl PrincipalQuery for Server {
+                     PrincipalFilter::Name(name) | PrincipalFilter::Email(name) => {
+                         filters.push(SearchFilter::is_in_set(
+                             match self.account_id_from_email(&name, false).await? {
+-                                Some(account_id) => {
++                                Some(account_id)
++                                    if self
++                                        .is_account_visible(
++                                            access_token,
++                                            &principal_ids,
++                                            account_id,
++                                        )
++                                        .await? =>
++                                {
++                                    principal_ids.insert(account_id);
+                                     RoaringBitmap::from_sorted_iter([account_id]).unwrap()
+                                 }
+-                                None => RoaringBitmap::new(),
++                                _ => RoaringBitmap::new(),
+                             },
+                         ));
+                     }
+                     PrincipalFilter::AccountIds(ids) => {
+-                        filters.push(SearchFilter::is_in_set(
+-                            ids.into_iter()
+-                                .filter_map(|id| {
+-                                    let id = id.document_id();
+-                                    if principal_ids.contains(id) {
+-                                        Some(id)
+-                                    } else {
+-                                        None
+-                                    }
+-                                })
+-                                .collect::<RoaringBitmap>(),
+-                        ));
++                        let mut account_ids = RoaringBitmap::new();
++                        for id in ids {
++                            let id = id.document_id();
++                            if self
++                                .is_account_visible(access_token, &principal_ids, id)
++                                .await?
++                            {
++                                principal_ids.insert(id);
++                                account_ids.insert(id);
++                            }
++                        }
++                        filters.push(SearchFilter::is_in_set(account_ids));
+                     }
+                     PrincipalFilter::Text(text) => {
+                         filters.push(SearchFilter::is_in_set(
+-- 
+2.52.0
+
