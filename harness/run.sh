@@ -16,6 +16,9 @@
 #   harness/run.sh directory EXPECT [IMAGE]          whose accounts a signed-in person can find
 #                                                    (directory/directory_probe.py); EXPECT is stock
 #                                                    or patched
+#   harness/run.sh replies EXPECT [IMAGE]            which replies the spam filter trusts and learns from
+#                                                    (replies/replies_probe.py); EXPECT is stock or
+#                                                    patched
 #
 # IMAGE defaults to UPSTREAM_IMAGE, upstream's own image of the release upstream.lock pins. Every run starts
 # from an empty database and removes it again; the passwords are generated per run and
@@ -51,7 +54,7 @@ if [ "${1:-}" = push ]; then
   COMPOSE+=(-f push/docker-compose.push.yml)
 fi
 case "${1:-}" in
-  directory) COMPOSE+=(-f "$1/docker-compose.$1.yml") ;;
+  directory | replies) COMPOSE+=(-f "$1/docker-compose.$1.yml") ;;
 esac
 
 down() {
@@ -107,8 +110,13 @@ case "${1:-}" in
     up "${3:-$UPSTREAM_IMAGE}"
     python3 directory/directory_probe.py "$expect"
     ;;
+  replies)
+    expect="${2:?give stock or patched}"
+    up "${3:-$UPSTREAM_IMAGE}"
+    python3 replies/replies_probe.py "$expect"
+    ;;
   *)
-    sed -n '2,22p' "$0" >&2
+    sed -n '2,25p' "$0" >&2
     exit 2
     ;;
 esac

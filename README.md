@@ -20,7 +20,7 @@ are about the scheduling mail the server sends: a copy kept in Sent, an invitati
 attendee adds, and meeting notes written as rich text. `0028` is too: the meeting link, for guests
 whose calendar does not read where the server writes it. `0027` puts the deployment's own brand,
 Work Suite, on what the server sends and shows in place of the vendor's. `0029` is about whose
-accounts a signed-in person can find.
+accounts a signed-in person can find, and `0030` about whose replies the spam filter trusts.
 `0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
 1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
 instead: each is upstream's fix adapted to 0.16.27, and its commit message names the release it
@@ -57,6 +57,7 @@ comes from. Each patch's commit message says what it changes.
 | [`0027`](patches/0027-work-suite-branding-on-what-the-server-sends.patch) | Without the enterprise feature no logo can be configured, so every scheduling and reminder email carried the vendor's built-in logo, and the RSVP and sign-in pages drew it too. Calendar objects named the vendor in `PRODID`; the reminder footer pointed at a self-service portal this deployment does not have; IMAP, POP3, ManageSieve and SMTP greetings, implementation names, auth realms, the autoconfig provider name and the outbound User-Agent named the vendor. | The Work Suite wordmark (`resources/brand/`, drawn from the deployment's brand source) is the logo in every email and on both pages, in its brand blue; the pages' error boxes keep the red of their error text. `PRODID` is `-//Kempu//Work Suite//EN`. The reminder footer says the email comes from the event's email reminder and that removing the reminder stops it, in every language. The client-facing names say Work Suite, or nothing. The `Received` trace header is unchanged: a client matches its exact text. |
 | [`0028`](patches/0028-meeting-link-reaches-every-calendar.patch) | A JMAP client keeps an event's video-call link in `virtualLocations`, which is written as an RFC 7986 `CONFERENCE`, and the scheduling messages carried it as that alone, without the `VALUE=URI` the RFC requires. Google Calendar, Outlook and Apple Calendar read no `CONFERENCE`: a guest on one of them got the invitation, and an event without the link. | Every invitation and update the organizer sends also carries each link as a line of its `DESCRIPTION` (`<label>: <uri>`), after the notes. Where the notes are only a `STYLED-DESCRIPTION`, or there are none, that `DESCRIPTION` is marked `DERIVED` (see `0026`), which this server's own JMAP view ignores, so an attendee here does not get the link twice; a `DESCRIPTION` of the organizer's own gets the links appended. A link already in the notes is not repeated. Every `CONFERENCE` gets `VALUE=URI`. The stored event is unchanged; a cancellation carries no link. |
 | [`0029`](patches/0029-directory-shows-the-own-organisation.patch) | Without tenants, which are an enterprise feature, the server treats the accounts of all the domains it hosts as one directory, and every JMAP, DAV and IMAP lookup answers from it. | A person sees the accounts on their own organisation's domains, and those something is shared with, in either direction. Every other account answers exactly as one that does not exist. An organisation's domains are those of the person's own addresses, of the addresses of the groups they are a member of, and of the other members of those groups, so **an organisation with several domains needs one group that all its people are members of**. An administrator, and any holder of `sysAccountQuery` or `impersonate`, still sees every account, and a tenant's accounts still see their tenant. A share with someone in another organisation keeps working and can be changed or removed, but only an administrator can make a new one. |
+| [`0030`](patches/0030-trusted-reply-needs-authenticated-sender.patch) | A message the spam filter classified as spam stayed in the Inbox, and was kept as a sample of good mail to train the filter with, when it answered something the recipient had sent. Whether it does is read from a Message-ID and a subject in its own headers, which any sender can write. | The sender must be authenticated too, by a DMARC pass or by signing in to submit the message, as was already required of a sender in the recipient's contacts. Any other reply is delivered as the filter classified it, and nothing is learned from it. |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
 reindex once (`0003` to `0028` do not touch the index). The image says which index it writes: the label
@@ -245,6 +246,20 @@ colleague, a colleague and a shared mailbox on the organisation's other domain, 
 shares, all of whom must be found. It also checks that a share shows neither side the rest of the
 other's organisation, and that an administrator still sees everyone. Run it with the image being
 deployed, and on every upstream update.
+
+### The replies harness
+
+```sh
+harness/run.sh replies stock               # upstream's image: trusts every reply
+harness/run.sh replies patched IMAGE       # a patched image
+```
+
+`replies` measures `0030` with a spam threshold so low that the filter calls every message spam, so
+that only trust keeps one in the Inbox. The recipient has written to a partner; over SMTP come a
+reply in the partner's name that fails DMARC, a reply from a domain without DMARC, a message from the
+partner that answers nothing, and the partner's own reply, which passes DMARC. Only the last may stay
+in the Inbox and be learned from. The harness brings its own DNS, so nothing is looked up outside.
+Run it with the image being deployed, and on every upstream update.
 
 ## Hygiene
 

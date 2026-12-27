@@ -1,0 +1,16 @@
+# The replies harness: the search harness with SMTP published to 127.0.0.1, so mail arrives the
+# way a stranger's does, and with its own DNS, so a sender can pass DMARC. Layered over
+# ../docker-compose.yml by `run.sh replies`. See replies_probe.py.
+services:
+  stalwart:
+    dns: ["127.0.0.1"]
+    ports:
+      - "127.0.0.1:${HARNESS_SMTP_PORT:-12525}:25"
+
+  dns:
+    image: python:3.13-alpine@sha256:1e1f6334529d1fb26a2ef619d7cffb30a7c7d7cc1cc7338ebee283a58d1aeaca
+    command: ["python3", "/dns/dns.py"]
+    init: true
+    network_mode: "service:stalwart"
+    volumes:
+      - ./replies/dns.py:/dns/dns.py:ro
