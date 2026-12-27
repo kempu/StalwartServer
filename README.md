@@ -151,22 +151,26 @@ others, instead of a fork published elsewhere.
 ## Building
 
 `upstream.lock` pins everything: the upstream tag and commit, the build and runtime images by
-digest, the features, the release name. `scripts/build-image.sh` is the whole build. It runs
-`scripts/ci-prepare.sh`, which runs the publish gate, clones that commit, refuses it if it is not
-the pinned one, applies `patches/` in order and copies the `Dockerfile` into the patched tree
-(the build context). Then it runs one `docker buildx build` whose every argument comes from
-`upstream.lock`, and refuses the image unless the server binary inside it is x86-64:
+digest, the features, the release name. A build is two steps, and no version is stated anywhere else:
+
+1. `scripts/build-binary.sh`, in a container of the image `build.Dockerfile` makes: the pinned Rust
+   image with a C++ compiler and libclang. It runs `scripts/ci-prepare.sh`, which runs the publish
+   gate, clones that commit, refuses it if it is not the pinned one and applies `patches/` in
+   order. Then it compiles the server and refuses a binary that is not x86-64. It leaves `out/`:
+   the binary and the `Dockerfile`.
+2. `docker build` of `out/`, for linux/amd64.
 
 ```sh
-bash scripts/build-image.sh                  # stalwart-server:<RELEASE>, in local docker
-bash scripts/build-image.sh --push IMAGE     # IMAGE:<RELEASE> pushed, and its digest printed
+bash scripts/build-image.sh                  # both, into local docker: stalwart-server:<RELEASE>
 ```
 
-The image is linux/amd64 whatever the host: the compile stages run on the build platform and
-cross-compile to x86_64, so an arm64 machine compiles natively and emulates only the runtime
-stage's few `RUN` steps.
+The published image is built by the same two, each in a step of its own, so the compile has a whole
+container's memory.
 
-The Dockerfile is upstream's own, with four differences:
+The binary is x86-64 whatever the host: an arm64 machine cross-compiles, and emulates only the
+image's few `RUN` steps.
+
+There are four differences to upstream's own Dockerfile:
 
 - **Every image is pinned by digest**; upstream's floats on `:latest`.
 - **Only `CARGO_FEATURES` is compiled** (`postgres s3`), and **not `enterprise`**: that code is
@@ -186,9 +190,11 @@ The Dockerfile is upstream's own, with four differences:
 **Memory.** Measured on v0.16.21-kempu.1: the build peaks at about 4.1 GB, and nearly all of it
 is the last step, linking the server with thin LTO across every crate, which needs about 4 GB
 whatever `BUILD_JOBS` is. Under a 3.8 GB cap that link is killed with SIGKILL at the end of the
-build, and so it is inside any BuildKit daemon with a fixed memory limit below that. The largest
-single crate, `registry` (about 87,000 lines of generated code), peaks at 1.45 GB. Give the
-builder 6 GB.
+build. The largest single crate, `registry` (about 87,000 lines of generated code), peaks at
+1.45 GB. Give the compile 5 GB. A BuildKit daemon often has less than that, which is why the
+compile is not a stage of the `Dockerfile`.
+
+Give its container no secret: the compile runs the build code of several hundred crates.
 
 The image carries `/usr/share/doc/stalwart/SOURCE`, naming this repository and the exact
 revision it was built from.
