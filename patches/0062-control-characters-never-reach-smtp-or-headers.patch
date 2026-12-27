@@ -1,0 +1,708 @@
+From 595174de6c210b38afc278ae14c680ad59adcb06 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:53:36 +0200
+Subject: [PATCH 62/64] smtp, sieve: control characters never reach SMTP
+ commands or headers
+
+The parameters of a delivery notification, ENVID and ORCPT, are decoded
+when they arrive: "+0D+0A" becomes a line break. They were written as
+decoded into the MAIL FROM and RCPT TO sent to the next server, so a
+signed-in sender could put commands of their own into that session.
+The address of a Sieve redirect or notify could carry a line break the
+same way, and the parameters of a mailto: URI could add headers to the
+notification.
+
+- MAIL FROM and RCPT TO are refused with 501 5.5.4 when an address,
+  ENVID or ORCPT holds a control character.
+- The client that writes these commands refuses such an address as a
+  permanent failure, wherever it came from, and encodes ENVID again.
+- A Sieve script cannot redirect to or notify an address with a control
+  character, and the header names and values it makes for notifications
+  and vacation replies cannot hold a line break.
+
+The Sieve engine is the crate sieve-rs. Its source is put into
+crates/sieve-rs before the patches are applied, and the workspace uses
+it from there instead of the registry's. The dependencies of the
+crate's own tests, which its repository does not carry, are left out.
+---
+ Cargo.lock                                    |   2 -
+ Cargo.toml                                    |   2 +
+ crates/sieve-rs/Cargo.toml                    |   6 -
+ .../src/runtime/actions/action_notify.rs      |  39 ++--
+ .../src/runtime/actions/action_redirect.rs    |   3 +
+ .../src/runtime/actions/action_vacation.rs    |   6 +-
+ .../sieve-rs/src/runtime/hardening_tests.rs   | 116 +++++++++++
+ crates/sieve-rs/src/runtime/mod.rs            |   2 +
+ crates/smtp/src/inbound/mail.rs               |  14 ++
+ crates/smtp/src/inbound/rcpt.rs               |  14 ++
+ crates/smtp/src/outbound/session.rs           | 183 +++++++++++++++++-
+ 11 files changed, 353 insertions(+), 34 deletions(-)
+ create mode 100644 crates/sieve-rs/src/runtime/hardening_tests.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3d63e0d..a987531 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7875,8 +7875,6 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+ [[package]]
+ name = "sieve-rs"
+ version = "0.7.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bd00a548fde57bd0c8e7c13ae65fc5fe30bd923ff8655c81e010f3f02a90997b"
+ dependencies = [
+  "ahash",
+  "arc-swap",
+diff --git a/Cargo.toml b/Cargo.toml
+index c1218df..10f697c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,6 +12,7 @@ members = [
+     "crates/imap-proto",
+     "crates/smtp",
+     "crates/managesieve",
++    "crates/sieve-rs",
+     "crates/pop3",
+     "crates/dav-proto",
+     "crates/scim-proto",
+@@ -82,3 +83,4 @@ rpath = false
+ hickory-proto = { git = "https://github.com/stalwartlabs/hickory-dns", branch = "stalwart/0.26" }
+ hickory-net = { git = "https://github.com/stalwartlabs/hickory-dns", branch = "stalwart/0.26" }
+ hickory-resolver = { git = "https://github.com/stalwartlabs/hickory-dns", branch = "stalwart/0.26" }
++sieve-rs = { path = "crates/sieve-rs" }
+diff --git a/crates/sieve-rs/Cargo.toml b/crates/sieve-rs/Cargo.toml
+index 9818f52..bc2e3dc 100644
+--- a/crates/sieve-rs/Cargo.toml
++++ b/crates/sieve-rs/Cargo.toml
+@@ -25,12 +25,6 @@ arc-swap = "1.7.1"
+ rkyv = { version = "0.8", optional = true }
+ serde = { version = "1.0", features = ["derive", "rc"], optional = true }
+ 
+-[dev-dependencies]
+-mail-parser = { version = "0.11", features = ["full_encoding", "serde", "rkyv"] }
+-serde = { version = "1.0", features = ["derive", "rc"] }
+-serde_json = "1.0"
+-evalexpr = "13.1.0"
+-
+ [features]
+ default = []
+ rkyv = ["dep:rkyv", "mail-parser/rkyv"]
+diff --git a/crates/sieve-rs/src/runtime/actions/action_notify.rs b/crates/sieve-rs/src/runtime/actions/action_notify.rs
+index 718fde0..5764422 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_notify.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_notify.rs
+@@ -15,7 +15,10 @@ use crate::{
+     },
+ };
+ 
+-use super::action_vacation::MAX_SUBJECT_LEN;
++use super::{
++    action_editheader::RemoveCrLf,
++    action_vacation::{MAX_SUBJECT_LEN, write_header},
++};
+ 
+ impl Notify {
+     pub(crate) fn exec(&self, ctx: &mut Context) {
+@@ -93,9 +96,7 @@ impl Notify {
+                 + 200;
+ 
+             let mut message = Vec::with_capacity(message_len);
+-            message.extend_from_slice(b"From: ");
+-            message.extend_from_slice(from.as_bytes());
+-            message.extend_from_slice(b"\r\n");
++            write_header(&mut message, "From: ", &from);
+ 
+             for (header, addresses) in [("To: ", &params.to), ("Cc: ", &params.cc)] {
+                 if !addresses.is_empty() {
+@@ -136,10 +137,7 @@ impl Notify {
+                     }
+                     _ => (),
+                 }
+-                message.extend_from_slice(header.as_str().as_bytes());
+-                message.extend_from_slice(b": ");
+-                message.extend_from_slice(value.as_bytes());
+-                message.extend_from_slice(b"\r\n");
++                write_header(&mut message, &format!("{}: ", header.as_str()), value);
+             }
+ 
+             if !has_date {
+@@ -180,6 +178,7 @@ impl Notify {
+             } else {
+                 ctx.message.subject().unwrap_or_default()
+             };
++            let subject = subject.remove_crlf(usize::MAX);
+             let mut iter = subject.chars().enumerate();
+             let mut buf = [0; 4];
+             #[allow(clippy::while_let_on_iterator)]
+@@ -393,6 +392,7 @@ fn parse_mailto(uri: &str) -> Option<MailtoMessage> {
+                     let ch = ((hex1 as u8) << 4) | hex2 as u8;
+ 
+                     match &state {
++                        State::ParamName if !is_param_char(ch) => return None,
+                         State::Address((header, has_at)) => match ch {
+                             b',' => {
+                                 if *has_at {
+@@ -400,7 +400,7 @@ fn parse_mailto(uri: &str) -> Option<MailtoMessage> {
+                                         &mut params,
+                                         header.clone(),
+                                         String::from_utf8(std::mem::take(&mut buf)).ok()?,
+-                                    );
++                                    )?;
+                                     has_addresses = true;
+                                     state = State::Address((header.clone(), false));
+                                 } else {
+@@ -431,7 +431,7 @@ fn parse_mailto(uri: &str) -> Option<MailtoMessage> {
+                         &mut params,
+                         header.clone(),
+                         String::from_utf8(std::mem::take(&mut buf)).ok()?,
+-                    );
++                    )?;
+                     state = State::Address((header.clone(), false));
+                     has_addresses = true;
+                 }
+@@ -445,7 +445,7 @@ fn parse_mailto(uri: &str) -> Option<MailtoMessage> {
+                             &mut params,
+                             header.clone(),
+                             String::from_utf8(std::mem::take(&mut buf)).ok()?,
+-                        );
++                        )?;
+                         has_addresses = true;
+                     }
+                     state = State::ParamName;
+@@ -490,7 +490,7 @@ fn parse_mailto(uri: &str) -> Option<MailtoMessage> {
+                             &mut params,
+                             header,
+                             String::from_utf8(std::mem::take(&mut buf)).ok()?,
+-                        );
++                        )?;
+                     }
+                     state = State::ParamName;
+                 }
+@@ -509,7 +509,7 @@ fn parse_mailto(uri: &str) -> Option<MailtoMessage> {
+             },
+             _ => match &state {
+                 State::ParamName => {
+-                    if ch.is_ascii_alphanumeric() || b"-_".contains(&ch) {
++                    if is_param_char(ch) {
+                         buf.push(ch);
+                     } else {
+                         return None;
+@@ -528,7 +528,7 @@ fn parse_mailto(uri: &str) -> Option<MailtoMessage> {
+         let value = String::from_utf8(std::mem::take(&mut buf)).ok()?;
+         match state {
+             State::Address((header, true)) => {
+-                insert_address(&mut params, header, value);
++                insert_address(&mut params, header, value)?;
+                 has_addresses = true;
+             }
+             State::ParamName => {
+@@ -550,8 +550,16 @@ fn parse_mailto(uri: &str) -> Option<MailtoMessage> {
+     if has_addresses { Some(params) } else { None }
+ }
+ 
++fn is_param_char(ch: u8) -> bool {
++    ch.is_ascii_alphanumeric() || b"-_".contains(&ch)
++}
++
+ #[inline(always)]
+-fn insert_address(params: &mut MailtoMessage, name: HeaderName, value: String) {
++fn insert_address(params: &mut MailtoMessage, name: HeaderName, value: String) -> Option<()> {
++    if value.contains(|ch: char| ch.is_control()) {
++        return None;
++    }
++
+     if !params
+         .to
+         .iter()
+@@ -572,4 +580,5 @@ fn insert_address(params: &mut MailtoMessage, name: HeaderName, value: String) {
+             _ => (),
+         }
+     }
++    Some(())
+ }
+diff --git a/crates/sieve-rs/src/runtime/actions/action_redirect.rs b/crates/sieve-rs/src/runtime/actions/action_redirect.rs
+index 10a0ce0..9e46013 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_redirect.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_redirect.rs
+@@ -118,6 +118,9 @@ pub(crate) fn sanitize_address(addr: &str) -> Option<String> {
+                 has_dot = false;
+             }
+             '>' => (),
++            _ if ch.is_control() && (in_quote || !ch.is_ascii_whitespace()) => {
++                return None;
++            }
+             _ => {
+                 if !ch.is_ascii_whitespace() || in_quote {
+                     result.push(ch);
+diff --git a/crates/sieve-rs/src/runtime/actions/action_vacation.rs b/crates/sieve-rs/src/runtime/actions/action_vacation.rs
+index db75787..a2526fd 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_vacation.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_vacation.rs
+@@ -21,6 +21,8 @@ use crate::{
+     runtime::tests::TestResult,
+ };
+ 
++use super::action_editheader::RemoveCrLf;
++
+ pub(crate) const MAX_SUBJECT_LEN: usize = 256;
+ 
+ impl TestVacation {
+@@ -329,8 +331,8 @@ impl Vacation {
+     }
+ }
+ 
+-fn write_header(buf: &mut Vec<u8>, name: &str, value: &str) {
++pub(super) fn write_header(buf: &mut Vec<u8>, name: &str, value: &str) {
+     buf.extend_from_slice(name.as_bytes());
+-    buf.extend_from_slice(value.as_bytes());
++    buf.extend_from_slice(value.remove_crlf(usize::MAX).as_bytes());
+     buf.extend_from_slice(b"\r\n");
+ }
+diff --git a/crates/sieve-rs/src/runtime/hardening_tests.rs b/crates/sieve-rs/src/runtime/hardening_tests.rs
+new file mode 100644
+index 0000000..7874a97
+--- /dev/null
++++ b/crates/sieve-rs/src/runtime/hardening_tests.rs
+@@ -0,0 +1,116 @@
++/*
++ * SPDX-License-Identifier: AGPL-3.0-only
++ */
++
++use std::sync::Arc;
++
++use super::RuntimeError;
++use crate::{Compiler, Envelope, Event, Input, Runtime};
++
++const MESSAGE: &str = concat!(
++    "From: Sam Rivera <sam@example.org>\r\n",
++    "To: alex@example.com\r\n",
++    "Subject: Lunch\r\n",
++    "\r\n",
++    "See you there\r\n",
++);
++
++/// Runs a script the way the server does and returns what it asked for
++fn run(runtime: &Runtime, script: &str, message: &str) -> (Vec<Event>, Option<RuntimeError>) {
++    let script = Arc::new(Compiler::new().compile(script.as_bytes()).unwrap());
++    let mut context = runtime
++        .filter(message.as_bytes())
++        .with_user_address("alex@example.com")
++        .with_envelope(Envelope::From, "sam@example.org")
++        .with_envelope(Envelope::To, "alex@example.com");
++    let mut input = Input::script("test", script);
++    let mut events = Vec::new();
++    let mut error = None;
++    while let Some(result) = context.run(input) {
++        input = Input::True;
++        match result {
++            Ok(event) => {
++                // The answer that lets a reply go out
++                if matches!(&event, Event::DuplicateId { .. }) {
++                    input = Input::False;
++                }
++                events.push(event);
++            }
++            Err(err) => error = Some(err),
++        }
++    }
++    (events, error)
++}
++
++fn messages(events: &[Event]) -> Vec<&str> {
++    events
++        .iter()
++        .filter_map(|event| match event {
++            Event::CreatedMessage { message, .. } => Some(std::str::from_utf8(message).unwrap()),
++            _ => None,
++        })
++        .collect()
++}
++
++fn is_sent(events: &[Event]) -> bool {
++    events
++        .iter()
++        .any(|event| matches!(event, Event::SendMessage { .. }))
++}
++
++#[test]
++fn addresses_cannot_carry_commands() {
++    let runtime = Runtime::new();
++
++    for (address, sent) in [
++        ("casey@example.net", true),
++        ("\r\n casey@example.net", true),
++        ("\\\"casey\r\nRCPT TO:<x@example.net>\\\"@example.net", false),
++        ("casey\0@example.net", false),
++    ] {
++        let script = format!("redirect \"{address}\";");
++        let (events, _) = run(&runtime, &script, MESSAGE);
++        assert_eq!(is_sent(&events), sent, "{address:?}");
++    }
++
++    for (address, sent) in [
++        ("casey@example.net", true),
++        ("casey%0D%0ARCPT TO:<x%40example.net>@example.net", false),
++        ("casey%00@example.net", false),
++        ("casey@example.net?cc=x%0D%0ARCPT%20TO:x@example.net", false),
++    ] {
++        let script = format!(
++            "require [\"enotify\", \"variables\"];\n\
++             set \"to\" \"{address}\";\n\
++             notify \"mailto:${{to}}\";"
++        );
++        let (events, _) = run(&runtime, &script, MESSAGE);
++        assert_eq!(is_sent(&events), sent, "{address:?}");
++    }
++}
++
++#[test]
++fn header_values_cannot_carry_headers() {
++    let runtime = Runtime::new();
++
++    for script in [
++        "require [\"enotify\", \"variables\"];\n\
++         set \"x\" \"y\";\n\
++         notify :from \"alex@example.com\r\nX-Injected: 1\"\n\
++         \"mailto:casey@example.net?subject=a%0D%0AX-Injected:%201&x-other=a%0D%0AX-Injected:%201${x}\";",
++        "require [\"enotify\", \"variables\"];\n\
++         set \"x\" \"y\";\n\
++         notify :message \"a\r\nX-Injected: 1\" \"mailto:casey@example.net?body=${x}\";",
++        "require [\"enotify\", \"variables\"];\n\
++         set \"x\" \"casey@example.net?x%0D%0AX-Injected=1\";\n\
++         notify \"mailto:${x}\";",
++        "require \"vacation\";\n\
++         vacation :subject \"a\r\nX-Injected: 1\" :from \"alex@example.com\r\nX-Injected: 1\" \"Away\";",
++    ] {
++        let (events, _) = run(&runtime, script, MESSAGE);
++        for message in messages(&events) {
++            let (headers, _) = message.split_once("\r\n\r\n").unwrap();
++            assert!(!headers.contains("\nX-Injected"), "{message}");
++        }
++    }
++}
+diff --git a/crates/sieve-rs/src/runtime/mod.rs b/crates/sieve-rs/src/runtime/mod.rs
+index 71609b0..09a7486 100644
+--- a/crates/sieve-rs/src/runtime/mod.rs
++++ b/crates/sieve-rs/src/runtime/mod.rs
+@@ -8,6 +8,8 @@ pub mod actions;
+ pub mod context;
+ pub mod eval;
+ pub mod expression;
++#[cfg(test)]
++mod hardening_tests;
+ pub mod tests;
+ pub mod variables;
+ 
+diff --git a/crates/smtp/src/inbound/mail.rs b/crates/smtp/src/inbound/mail.rs
+index 482f191..a2119c7 100644
+--- a/crates/smtp/src/inbound/mail.rs
++++ b/crates/smtp/src/inbound/mail.rs
+@@ -6,6 +6,7 @@
+ 
+ use crate::{
+     core::{Session, SessionAddress},
++    outbound::session::has_control,
+     scripts::ScriptResult,
+ };
+ use common::{config::smtp::session::Stage, network::SessionStream, scripts::ScriptModification};
+@@ -109,6 +110,19 @@ impl<T: SessionStream> Session<T> {
+             return self.write(message).await;
+         }
+ 
++        // Both end up in the commands and reports sent to other servers
++        if has_control(&from.address) || from.env_id.as_deref().is_some_and(has_control) {
++            trc::event!(
++                Smtp(SmtpEvent::InvalidSenderAddress),
++                SpanId = self.data.session_id,
++                From = from.address.escape_debug().to_string(),
++            );
++
++            return self
++                .write(b"501 5.5.4 Control characters are not allowed.\r\n")
++                .await;
++        }
++
+         let (address, address_lcase, domain) = if !from.address.is_empty() {
+             let address_lcase = from.address.to_lowercase_address(true);
+             let domain = address_lcase.domain_part().into();
+diff --git a/crates/smtp/src/inbound/rcpt.rs b/crates/smtp/src/inbound/rcpt.rs
+index 1eb25e0..e1e6bcd 100644
+--- a/crates/smtp/src/inbound/rcpt.rs
++++ b/crates/smtp/src/inbound/rcpt.rs
+@@ -6,6 +6,7 @@
+ 
+ use crate::{
+     core::{Session, SessionAddress},
++    outbound::session::has_control,
+     scripts::ScriptResult,
+ };
+ use common::{
+@@ -69,6 +70,19 @@ impl<T: SessionStream> Session<T> {
+                 .await;
+         }
+ 
++        // Both end up in the commands and reports sent to other servers
++        if has_control(&to.address) || to.orcpt.as_deref().is_some_and(has_control) {
++            trc::event!(
++                Smtp(SmtpEvent::InvalidRecipientAddress),
++                SpanId = self.data.session_id,
++                To = to.address.escape_debug().to_string(),
++            );
++
++            return self
++                .write(b"501 5.5.4 Control characters are not allowed.\r\n")
++                .await;
++        }
++
+         // Build RCPT
+         let address_lcase = to.address.to_lowercase_address(true);
+         let rcpt = SessionAddress {
+diff --git a/crates/smtp/src/outbound/session.rs b/crates/smtp/src/outbound/session.rs
+index 7f0d5c7..d90466c 100644
+--- a/crates/smtp/src/outbound/session.rs
++++ b/crates/smtp/src/outbound/session.rs
+@@ -16,9 +16,12 @@ use directory::Credentials;
+ use smtp_proto::{
+     EXT_CHUNKING, EXT_DSN, EXT_REQUIRE_TLS, EXT_SIZE, EXT_SMTP_UTF8, EhloResponse, MAIL_REQUIRETLS,
+     MAIL_RET_FULL, MAIL_RET_HDRS, MAIL_SMTPUTF8, RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE,
+-    RCPT_NOTIFY_NEVER, RCPT_NOTIFY_SUCCESS, Severity,
++    RCPT_NOTIFY_NEVER, RCPT_NOTIFY_SUCCESS, Response, Severity,
++};
++use std::{
++    fmt::{self, Display, Write},
++    time::Instant,
+ };
+-use std::{fmt::Write, time::Instant};
+ use tokio::io::{AsyncRead, AsyncWrite};
+ use trc::DeliveryEvent;
+ 
+@@ -33,6 +36,45 @@ pub struct SessionParams<'x> {
+     pub session_id: u64,
+ }
+ 
++/// Whether a value would break out of the SMTP command it is written into.
++pub(crate) fn has_control(value: &str) -> bool {
++    value.chars().any(|ch| ch.is_control())
++}
++
++fn invalid_address(
++    hostname: &str,
++    command: &str,
++    esc: [u8; 3],
++) -> Status<HostResponse<Box<str>>, ErrorDetails> {
++    Status::PermanentFailure(ErrorDetails {
++        entity: hostname.into(),
++        details: Error::UnexpectedResponse(UnexpectedResponse {
++            command: command.into(),
++            response: Response {
++                code: 553,
++                esc,
++                message: "Control characters are not allowed in an address.".into(),
++            },
++        }),
++    })
++}
++
++/// Encodes a parameter value (RFC 3461, section 4)
++struct XText<'x>(&'x str);
++
++impl Display for XText<'_> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        for byte in self.0.bytes() {
++            if byte.is_ascii_graphic() && !matches!(byte, b'+' | b'=') {
++                f.write_char(char::from(byte))?;
++            } else {
++                write!(f, "+{byte:02X}")?;
++            }
++        }
++        Ok(())
++    }
++}
++
+ impl MessageWrapper {
+     pub(super) async fn deliver<T: AsyncRead + AsyncWrite + Unpin>(
+         &self,
+@@ -122,7 +164,22 @@ impl MessageWrapper {
+         // MAIL FROM
+         let time = Instant::now();
+         smtp_client.timeout = params.conn_strategy.timeout_mail;
+-        let cmd = self.build_mail_from(&capabilities);
++        let cmd = match self.build_mail_from(&capabilities, params.local_hostname) {
++            Ok(cmd) => cmd,
++            Err(status) => {
++                trc::event!(
++                    Delivery(DeliveryEvent::MailFromRejected),
++                    SpanId = params.session_id,
++                    Hostname = params.hostname.to_string(),
++                    CausedBy = from_error_status(&status),
++                    Elapsed = time.elapsed(),
++                );
++
++                smtp_client.quit().await;
++                statuses.push(DeliveryResult::domain(status, rcpt_idxs));
++                return;
++            }
++        };
+         match smtp_client.cmd(cmd.as_bytes()).await.and_then(|r| {
+             if r.is_positive_completion() {
+                 Ok(r)
+@@ -172,7 +229,22 @@ impl MessageWrapper {
+                 continue;
+             }
+ 
+-            let cmd = self.build_rcpt_to(rcpt, &capabilities);
++            let cmd = match self.build_rcpt_to(rcpt, &capabilities, params.local_hostname) {
++                Ok(cmd) => cmd,
++                Err(status) => {
++                    trc::event!(
++                        Delivery(DeliveryEvent::RcptToRejected),
++                        SpanId = params.session_id,
++                        Hostname = params.hostname.to_string(),
++                        To = rcpt.address().escape_debug().to_string(),
++                        CausedBy = from_error_status(&status),
++                        Elapsed = time.elapsed(),
++                    );
++
++                    statuses.push(DeliveryResult::account(status, *rcpt_idx));
++                    continue;
++                }
++            };
+             match smtp_client.cmd(cmd.as_bytes()).await {
+                 Ok(response) => match response.severity() {
+                     Severity::PositiveCompletion => {
+@@ -406,7 +478,15 @@ impl MessageWrapper {
+         smtp_client.quit().await;
+     }
+ 
+-    fn build_mail_from(&self, capabilities: &EhloResponse<String>) -> String {
++    fn build_mail_from(
++        &self,
++        capabilities: &EhloResponse<String>,
++        local_hostname: &str,
++    ) -> Result<String, Status<HostResponse<Box<str>>, ErrorDetails>> {
++        if has_control(&self.message.return_path) {
++            return Err(invalid_address(local_hostname, "MAIL FROM", [5, 1, 7]));
++        }
++
+         let mut mail_from = String::with_capacity(self.message.return_path.len() + 60);
+         let _ = write!(mail_from, "MAIL FROM:<{}>", self.message.return_path);
+         if capabilities.has_capability(EXT_SIZE) {
+@@ -425,15 +505,24 @@ impl MessageWrapper {
+                 mail_from.push_str(" RET=HDRS");
+             }
+             if let Some(env_id) = &self.message.env_id {
+-                let _ = write!(mail_from, " ENVID={env_id}");
++                let _ = write!(mail_from, " ENVID={}", XText(env_id));
+             }
+         }
+ 
+         mail_from.push_str("\r\n");
+-        mail_from
++        Ok(mail_from)
+     }
+ 
+-    fn build_rcpt_to(&self, rcpt: &Recipient, capabilities: &EhloResponse<String>) -> String {
++    fn build_rcpt_to(
++        &self,
++        rcpt: &Recipient,
++        capabilities: &EhloResponse<String>,
++        local_hostname: &str,
++    ) -> Result<String, Status<HostResponse<Box<str>>, ErrorDetails>> {
++        if has_control(rcpt.address()) {
++            return Err(invalid_address(local_hostname, "RCPT TO", [5, 1, 3]));
++        }
++
+         let mut rcpt_to = String::with_capacity(rcpt.address().len() + 60);
+         let _ = write!(rcpt_to, "RCPT TO:<{}>", rcpt.address());
+         if capabilities.has_capability(EXT_DSN) {
+@@ -464,7 +553,7 @@ impl MessageWrapper {
+             }
+         }
+         rcpt_to.push_str("\r\n");
+-        rcpt_to
++        Ok(rcpt_to)
+     }
+ 
+     #[inline(always)]
+@@ -479,3 +568,79 @@ impl Recipient {
+         (self.flags & flag) != 0
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::queue::Message;
++    use common::config::smtp::queue::QueueName;
++    use std::net::{IpAddr, Ipv4Addr};
++
++    fn message(return_path: &str, rcpt: &str, env_id: Option<&str>) -> MessageWrapper {
++        MessageWrapper {
++            queue_id: 0,
++            queue_name: QueueName::default(),
++            is_multi_queue: false,
++            span_id: 0,
++            message: Message {
++                created: 0,
++                blob_hash: Default::default(),
++                return_path: return_path.into(),
++                recipients: vec![Recipient::new(rcpt)],
++                received_from_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
++                received_via_port: 0,
++                flags: 0,
++                env_id: env_id.map(Into::into),
++                priority: 0,
++                size: 0,
++                metadata: Default::default(),
++            },
++        }
++    }
++
++    #[test]
++    fn envelope_cannot_carry_commands() {
++        let capabilities = EhloResponse::<String> {
++            capabilities: EXT_DSN,
++            ..Default::default()
++        };
++        let build = |message: &MessageWrapper| {
++            (
++                message.build_mail_from(&capabilities, "mail.example.com"),
++                message.build_rcpt_to(
++                    &message.message.recipients[0],
++                    &capabilities,
++                    "mail.example.com",
++                ),
++            )
++        };
++
++        let (mail_from, rcpt_to) = build(&message(
++            "sender@example.com",
++            "j\u{f6}rg@example.org",
++            Some("id=1 + two\r\nRSET"),
++        ));
++        assert_eq!(
++            mail_from.unwrap(),
++            "MAIL FROM:<sender@example.com> ENVID=id+3D1+20+2B+20two+0D+0ARSET\r\n"
++        );
++        assert_eq!(rcpt_to.unwrap(), "RCPT TO:<j\u{f6}rg@example.org>\r\n");
++
++        for address in [
++            "\"a\r\nRCPT TO:<victim@example.net>\r\n\"@example.org",
++            "a@example.org>\nDATA",
++            "a@example.org\r",
++            "a\0@example.org",
++        ] {
++            let (mail_from, rcpt_to) = build(&message(address, address, None));
++            assert!(
++                matches!(mail_from, Err(Status::PermanentFailure(_))),
++                "{address:?}"
++            );
++            assert!(
++                matches!(rcpt_to, Err(Status::PermanentFailure(_))),
++                "{address:?}"
++            );
++        }
++    }
++}
+-- 
+2.52.0
+

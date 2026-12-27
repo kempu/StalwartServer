@@ -24,6 +24,9 @@
 #   harness/run.sh access EXPECT [IMAGE]             what a person reaches, changes or passes on beyond
 #                                                    what they were given (access/access_probe.py);
 #                                                    EXPECT is stock or patched
+#   harness/run.sh hardening EXPECT [IMAGE]          what the server refuses and what TLS negotiates
+#                                                    (hardening/hardening_probe.py); EXPECT is stock
+#                                                    or patched
 #
 # IMAGE defaults to UPSTREAM_IMAGE, upstream's own image of the release upstream.lock pins. Every run starts
 # from an empty database and removes it again; the passwords are generated per run and
@@ -57,6 +60,8 @@ if [ "${1:-}" = push ]; then
     chmod 644 ./*
   )
   COMPOSE+=(-f push/docker-compose.push.yml)
+elif [ "${1:-}" = hardening ]; then
+  COMPOSE+=(-f hardening/docker-compose.hardening.yml)
 fi
 case "${1:-}" in
   directory | replies | access) COMPOSE+=(-f "$1/docker-compose.$1.yml") ;;
@@ -126,8 +131,13 @@ case "${1:-}" in
     up "${3:-$UPSTREAM_IMAGE}"
     python3 access/access_probe.py "$expect"
     ;;
+  hardening)
+    expect="${2:?give stock or patched}"
+    up "${3:-$UPSTREAM_IMAGE}"
+    python3 hardening/hardening_probe.py "$expect"
+    ;;
   *)
-    sed -n '2,30p' "$0" >&2
+    sed -n '2,33p' "$0" >&2
     exit 2
     ;;
 esac

@@ -10,6 +10,14 @@ STALWART_TAG="v0.16.27"
 STALWART_COMMIT="aa47d8ef7bfba7200d3293198ac2592747b20e73"
 RELEASE="v0.16.27-kempu.8"
 
+# The Sieve engine, sieve-rs, which upstream takes from crates.io: here its commit "v0.7.3", the
+# version upstream's Cargo.lock pins. Its code was compared with the published crate and is the
+# same, without that crate's tests. Patches 0062 and 0063 change it, so ci-prepare.sh puts its
+# source into crates/sieve-rs. Move it together with Stalwart, to the version that release's
+# Cargo.lock names; drop it with those two patches.
+SIEVE_REPO="https://github.com/stalwartlabs/sieve.git"
+SIEVE_COMMIT="4d0a68e5e6ec6674d693b771eb52b9ac3a96b87b"
+
 # What the search index holds. Bump it whenever a patch (or an upstream update) changes what is
 # written to the index, and never otherwise: it is baked into the image as the label
 # io.github.kempu.stalwart-server.search-index-format, and a deployment compares that label with
@@ -42,6 +50,9 @@ RELEASE="v0.16.27-kempu.8"
 # the spam filter trusts and learns from.
 # Still "1" with 0040 to 0048: they decide who may read, change, share or sign in, where a push
 # may go, and how a recurrence reads in an email; nothing they touch is indexed.
+# Still "1" with 0060 to 0064: they refuse mail, bound the work of a filter or a report, and
+# change TLS. 0061 caps the words of an incoming report's own search keys, which are registry
+# rows the server writes with the report, not the message index.
 SEARCH_INDEX_FORMAT="1"
 
 # Upstream's own image of that release, which the harness measures as the stock baseline.

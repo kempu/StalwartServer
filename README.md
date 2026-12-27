@@ -23,7 +23,8 @@ Work Suite, on what the server sends and shows in place of the vendor's. `0029` 
 accounts a signed-in person can find, and `0030` about whose replies the spam filter trusts.
 `0040` to `0048` are security fixes about what one person can reach, change or pass on of another's:
 some from upstream's 0.16 branch after 0.16.27, some from its 1.x releases, and `0048` this
-repository's own.
+repository's own. `0060` to `0064` close holes in what a stranger's mail, or a user's own filter,
+can make the server do, and set the TLS it offers.
 `0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
 1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
 instead: each is upstream's fix adapted to 0.16.27, and its commit message names the release it
@@ -70,9 +71,14 @@ comes from. Each patch's commit message says what it changes.
 | [`0046`](patches/0046-file-folder-rights.patch) | `FileNode/set` did not look at the folder's rights: anyone a folder was shared with, to read only, could create in it and move files into it. A WebDAV copy or move asked for the right to rename the folder instead of the right to add to it, and an overwrite asked for the right to delete the folder replaced and not what was in it. | Creating in a folder, or moving into it, needs the right to add to it, moving out of it the right to remove from it, and an overwrite the right to delete all it replaces. (v0.16 branch, v1.0.0) |
 | [`0047`](patches/0047-recurrence-text-is-bounded.patch) | The recurrence line of a scheduling email listed every hour with every minute of the rule, repeats included, so an invitation with a long rule could make the server write gigabytes. | Each value is listed once and one that cannot occur not at all. (v0.16 branch) |
 | [`0048`](patches/0048-device-grant-registered-clients-only.patch) | A device sign-in was open to any client id: one that had registered itself without signing in, or none that was ever registered. The person approving sees only a code, and the client received a token for the whole account. | Only a client an administrator registered may start one (`unauthorized_client`), and one with a secret must present it to get the token. |
+| [`0060`](patches/0060-unauthenticated-mail-needs-one-valid-author.patch) | DMARC was checked for whatever domain the parser made of the `From` header. A malformed address (a control character or a second `@` inside it) was read as another domain than the one a mail program shows, so a sender passed DMARC for their own domain while showing someone else's. A message with several author domains, or none, was not checked at all. | Where DMARC is verified and the sender is not signed in, a message whose `From` names no author, an invalid one, or authors on more than one domain is refused with `550 5.7.1`. |
+| [`0061`](patches/0061-incoming-report-analysis-is-bounded.patch) | A DMARC, TLS or ARF report sent to an analysed address was parsed on the mail server's own threads, with no limit on how many waited, how many entries one held or how many search keys it produced: a few small compressed reports from anyone exhausted memory. | One report is analysed at a time, off those threads; at most 128 MiB of reports wait, and beyond that the sender is told to try later (`451`). Entries, recipients, archive members, search keys and logged entries are capped. |
+| [`0062`](patches/0062-control-characters-never-reach-smtp-or-headers.patch) | A line break encoded in a delivery-notification parameter (`ENVID`, `ORCPT`), or in the address of a Sieve `redirect` or `notify`, was written as a line break into the SMTP conversation with the next server, or into the headers of the notification. | Such a parameter or address is refused where it arrives, and the client that writes `MAIL FROM` and `RCPT TO` refuses it too. |
+| [`0063`](patches/0063-sieve-scripts-have-a-work-budget.patch) | A user's Sieve script was limited in the number of instructions, not in what one costs: a regular expression with backtracking, a `*?*?…` match or a replacement that grows a variable kept a thread busy for minutes per message. A `notify` by mail did not count as an outgoing message. Vacation replies and notifications also answered automated mail (`Auto-Submitted`), a header the engine no longer recognised. | Every search, copy and comparison is charged to one budget per run. A script that uses it up stops, and the message is kept in the Inbox. Expressions of users' scripts run on an engine without backtracking; a look-around, a back-reference and the other constructs that need it are refused when the script is saved. `notify` counts as an outgoing message. Automated mail gets no reply or notification. |
+| [`0064`](patches/0064-listeners-prefer-post-quantum-tls.patch) | The TLS listeners preferred X25519, and offered X25519, P-256 and TLS 1.2 on every port. A listener whose TLS could not be configured came up in plain text. | `SecP384r1MLKEM1024`, then `X25519MLKEM768`, then P-384, on TLS 1.3 only. Port 25 alone also takes TLS 1.2, X25519 and P-256, last: other mail servers without anything better would otherwise deliver in plain text. ACME and self-signed certificates have P-384 keys. A listener whose TLS cannot be configured does not start. |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
-reindex once (`0003` to `0028` and `0040` to `0048` do not touch the index). The image says which index it writes: the label
+reindex once (`0003` to `0064` do not touch the index). The image says which index it writes: the label
 `io.github.kempu.stalwart-server.search-index-format` (from `SEARCH_INDEX_FORMAT` in
 `upstream.lock`) changes exactly when the index does, so a deployment can compare it with what
 its database was last reindexed to and reindex only then. The harness's `rollout` mode rehearses
@@ -117,6 +123,21 @@ calendar shares; which grants hand out more than is held), `0046` in `-p jmap --
 `-p groupware --lib scheduling::format` (a long rule is listed once). The access harness measures
 all of them but `0040`, which the push harness does, and `0047`. The others change request
 handling that only a running server exercises.
+
+`0060` to `0062` carry tests in `cargo test -p smtp --lib --features test_mode` (which `From` headers are refused; that
+the report limits hold; that no address or parameter with a line break is written), `0062` and
+`0063` in `cargo test -p sieve-rs --lib` (addresses and headers a script makes; that every costly
+instruction ends within the budget, that ordinary scripts are not limited, and which expressions
+are refused), and `0064` in `cargo test -p common --lib config::server::tls` (the group and
+version real handshakes agree on, per port). The hardening harness below checks them on a running
+server.
+
+### The Sieve engine
+
+Stalwart takes its Sieve engine, `sieve-rs`, from crates.io. `0062` and `0063` change it, so
+`scripts/ci-prepare.sh` also clones that crate at the commit `upstream.lock` pins into
+`src/crates/sieve-rs`, and `0062` points the workspace at it. The changes are then ordinary
+patches here, reviewed and applied like the others, instead of a fork published elsewhere.
 
 ## Building
 
@@ -300,6 +321,20 @@ IMAP; a cancellation another account sends in the organizer's name; creating in,
 copying into a folder; and a device sign-in for a client that registered itself, one nobody
 registered and one an administrator did. Run it with the image being deployed, and on every
 upstream update.
+
+### The hardening harness
+
+```sh
+harness/run.sh hardening stock             # upstream's image: records the holes
+harness/run.sh hardening patched IMAGE     # a patched image
+```
+
+`hardening` measures `0060` and `0062` to `0064` on a running server: which TLS groups and
+versions port 465 and port 25 agree on, and which they prefer; that a malformed `From` is refused
+and an ordinary one is not; that a line break in `ENVID` or `ORCPT` is refused; that a script with a
+backtracking expression cannot be saved; and that a message whose script would run for minutes
+arrives within one. It needs an OpenSSL of 3.5 or later on the host, for the post-quantum groups.
+Run it with the image being deployed, and on every upstream update.
 
 ## Hygiene
 

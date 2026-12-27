@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../upstream.lock
 . "$ROOT/upstream.lock"
 
-for var in STALWART_REPO STALWART_TAG STALWART_COMMIT RELEASE SEARCH_INDEX_FORMAT CHEF_IMAGE RUNTIME_IMAGE CARGO_FEATURES BUILD_JOBS; do
+for var in STALWART_REPO STALWART_TAG STALWART_COMMIT SIEVE_REPO SIEVE_COMMIT RELEASE SEARCH_INDEX_FORMAT CHEF_IMAGE RUNTIME_IMAGE CARGO_FEATURES BUILD_JOBS; do
   [ -n "${!var:-}" ] || { echo "upstream.lock sets no $var" >&2; exit 1; }
 done
 case "$RELEASE" in
@@ -29,6 +29,14 @@ got="$(git -C "$SRC" rev-parse HEAD)"
   echo "upstream tag $STALWART_TAG is $got, not the $STALWART_COMMIT upstream.lock pins — refusing" >&2
   exit 1
 }
+
+# The Sieve engine is a crate of its own, which patches/ change in place. Its releases are not
+# all tagged, so it is fetched by commit, which git checks the content against.
+SIEVE="$SRC/crates/sieve-rs"
+git init --quiet "$SIEVE"
+git -C "$SIEVE" fetch --quiet --depth 1 "$SIEVE_REPO" "$SIEVE_COMMIT"
+git -C "$SIEVE" checkout --quiet --detach FETCH_HEAD
+rm -rf "$SIEVE/.git"
 
 shopt -s nullglob
 patches=("$ROOT"/patches/*.patch)

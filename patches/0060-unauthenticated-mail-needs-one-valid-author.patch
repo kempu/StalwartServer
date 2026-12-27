@@ -1,0 +1,323 @@
+From 4c43b3b13109ccc8fd23a422d7ed278afc0a2045 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:53:36 +0200
+Subject: [PATCH 60/64] smtp: unauthenticated mail needs one valid author
+
+DMARC was verified for whatever domain the address parser made of the
+From header, and the parser is lenient. It keeps control characters
+inside an address, so for
+
+  From: victim@bank.example<CR>@attacker.example
+  From: <victim@bank.example> <attacker@attacker.example>
+
+it reads the text behind the last "@": DMARC passed for the attacker's
+own domain while a mail program shows the victim's. A domain cut by a
+comment or a fold was read short or empty, and an empty one skipped the
+check, as did a message with authors on several domains or with none.
+
+Where DMARC is verified and the sender has not signed in, a message is
+now refused with 550 5.7.1 unless its From headers name at least one
+author, every address in them is valid and unambiguous, and all are on
+one domain. Mail a person submits is not affected.
+
+The rule is upstream's of its later mail-auth releases, which cannot be
+taken alone, and stricter in one point: a From header without any
+address is refused rather than skipped.
+---
+ crates/smtp/src/inbound/author.rs | 229 ++++++++++++++++++++++++++++++
+ crates/smtp/src/inbound/data.rs   |  23 ++-
+ crates/smtp/src/inbound/mod.rs    |   1 +
+ 3 files changed, 252 insertions(+), 1 deletion(-)
+ create mode 100644 crates/smtp/src/inbound/author.rs
+
+diff --git a/crates/smtp/src/inbound/author.rs b/crates/smtp/src/inbound/author.rs
+new file mode 100644
+index 0000000..1ee4f03
+--- /dev/null
++++ b/crates/smtp/src/inbound/author.rs
+@@ -0,0 +1,229 @@
++/*
++ * SPDX-License-Identifier: AGPL-3.0-only
++ */
++
++use mail_auth::common::to_a_label;
++use mail_parser::{Address, HeaderName, HeaderValue, Message};
++use std::borrow::Cow;
++
++const MAX_DOMAIN_LEN: usize = 253;
++const MAX_LABEL_LEN: usize = 63;
++
++/// Returns why the author of a message cannot be told from its From headers.
++///
++/// DMARC protects the domain a reader sees as the author. The address parser
++/// is lenient: it keeps control characters inside an address and cuts one off
++/// at a comment or a fold, and DMARC then reads the text behind the last `@`
++/// or skips the address. A message whose author is ambiguous is therefore
++/// refused instead of being checked against the wrong domain.
++pub(crate) fn invalid_author(message: &Message<'_>, raw_message: &[u8]) -> Option<&'static str> {
++    let mut author: Option<Cow<'_, str>> = None;
++
++    for header in message.headers() {
++        if header.name != HeaderName::From {
++            continue;
++        }
++        let HeaderValue::Address(addresses) = &header.value else {
++            return Some("Missing author address in From header.");
++        };
++        if raw_message
++            .get(header.offset_start as usize..header.offset_end as usize)
++            .is_none_or(is_domain_cut)
++        {
++            return Some("Invalid author address in From header.");
++        }
++
++        let addresses: Vec<_> = match addresses {
++            Address::List(list) => list.iter().collect(),
++            Address::Group(groups) => groups.iter().flat_map(|group| &group.addresses).collect(),
++        };
++        for mailbox in addresses {
++            let Some(address) = mailbox.address.as_deref() else {
++                if mailbox.name.is_none() {
++                    return Some("Invalid author address in From header.");
++                }
++                continue;
++            };
++            let Some(domain) = author_domain(address) else {
++                return Some("Invalid author address in From header.");
++            };
++            match &author {
++                Some(author) if *author != domain => {
++                    return Some("Multiple author domains in From header are not allowed.");
++                }
++                Some(_) => {}
++                None => author = Some(domain),
++            }
++        }
++    }
++
++    author
++        .is_none()
++        .then_some("Missing author address in From header.")
++}
++
++fn author_domain(address: &str) -> Option<Cow<'_, str>> {
++    // Skip an obsolete source route (@relay:user@example.com)
++    let address = address
++        .strip_prefix('@')
++        .and_then(|route| route.split_once(':'))
++        .map_or(address, |(_, address)| address);
++    let (local, domain) = address.rsplit_once('@')?;
++    let domain = to_a_label(domain);
++
++    // The parser removes the quotes of a local part, so blanks are fine
++    let is_valid = !local
++        .chars()
++        .any(|ch| ch.is_control() || matches!(ch, '@' | '<' | '>'))
++        && domain.len() <= MAX_DOMAIN_LEN
++        && domain.split('.').all(|label| {
++            !label.is_empty()
++                && label.len() <= MAX_LABEL_LEN
++                && label
++                    .bytes()
++                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
++        });
++
++    is_valid.then_some(domain)
++}
++
++/// Whether a comment, blank or fold interrupts a domain (`user@bank(x).example`):
++/// the parser ends the address there and takes the rest for the display name.
++fn is_domain_cut(from: &[u8]) -> bool {
++    let mut bytes = from.iter().copied().peekable();
++    let mut in_quotes = false;
++    let mut comment_depth = 0usize;
++    let mut in_domain = false;
++    let mut is_interrupted = false;
++
++    while let Some(byte) = bytes.next() {
++        match byte {
++            b'\\' if in_quotes || comment_depth > 0 => {
++                bytes.next();
++            }
++            b'"' if comment_depth == 0 => {
++                in_quotes = !in_quotes;
++                in_domain = false;
++            }
++            _ if in_quotes => {}
++            b'(' => {
++                comment_depth += 1;
++                is_interrupted = true;
++            }
++            b')' => comment_depth = comment_depth.saturating_sub(1),
++            _ if comment_depth > 0 => {}
++            b'@' => {
++                in_domain = true;
++                is_interrupted = false;
++            }
++            byte if byte.is_ascii_whitespace() || byte.is_ascii_control() => {
++                is_interrupted = true;
++            }
++            b'.' if in_domain && is_interrupted => return true,
++            _ if is_interrupted => in_domain = false,
++            _ => {}
++        }
++    }
++
++    false
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use mail_auth::AuthenticatedMessage;
++    use mail_parser::MessageParser;
++
++    fn check(headers: &str) -> Option<&'static str> {
++        let raw = format!("{headers}Subject: test\r\n\r\nbody\r\n");
++        let message = MessageParser::new().parse(raw.as_bytes()).unwrap();
++        invalid_author(&message, raw.as_bytes())
++    }
++
++    #[test]
++    fn refuses_authors_dmarc_would_misread() {
++        for from in [
++            // Read as attacker.example, although bank.example is on display
++            "victim@bank.example\r@attacker.example",
++            "victim@bank.example\u{1}@attacker.example",
++            "<victim@bank.example\u{1}@attacker.example>",
++            "victim@bank.example\0@attacker.example",
++            "victim@bank.example @attacker.example",
++            "<victim@bank.example\t@attacker.example>",
++            "<victim@bank.example> <attacker@attacker.example>",
++            // The first author is skipped
++            "victim@, attacker@attacker.example",
++            "victim@(x)bank.example, attacker@attacker.example",
++            "victim@\r\n bank.example, attacker@attacker.example",
++            // The author is cut off, so bank.example is never looked up
++            "victim@(x)bank.example",
++            "victim@bank(x).example",
++            "victim@mail.example(x).org",
++            "victim@mail.example\r\n .org",
++            "victim@bank.(x)example",
++            // Not a domain DMARC can look up
++            "victim@bank.example.",
++            "victim@bank.\x2eexample",
++            "victim@[192.0.2.1]",
++            // Two authors exempt the message from DMARC
++            "<victim@bank.example>, attacker@attacker.example",
++            "victim@bank(x).example, attacker@attacker.example",
++            // No author
++            "bank.example",
++            "\"victim@bank.example\"",
++            "undisclosed:;",
++            "",
++        ] {
++            assert!(check(&format!("From: {from}\r\n")).is_some(), "{from:?}");
++        }
++        assert!(check("To: someone@example.org\r\n").is_some());
++        assert!(
++            check("From: victim@bank.example\r\nFrom: attacker@attacker.example\r\n").is_some()
++        );
++    }
++
++    #[test]
++    fn accepts_well_formed_authors() {
++        for from in [
++            "user@sender.example",
++            "Name <USER@Sender.Example>, other@sender.example",
++            "user@sender.example (Cron Daemon)",
++            "(comment) user@sender.example",
++            "\"john smith\"@sender.example",
++            "<\"john smith\"@sender.example>",
++            "user+tag@sender.example",
++            "user@_dns.sender.example",
++            "Last, First <user@sender.example>",
++            "\"Last, First\" <user@sender.example>",
++            "John Q. Public <user@sender.example>",
++            ".NET Team <user@sender.example>",
++            "John @ Company <user@sender.example>",
++            "user@sender.example <user@sender.example>",
++            "=?utf-8?q?J=C3=B6rg?=\r\n <user@sender.example>",
++            "<@relay.example:user@sender.example>",
++            "Team: user@sender.example;",
++            "J\u{f6}rg <user@b\u{fc}cher.example>",
++            "MAILER-DAEMON@sender.example (Mail Delivery System)",
++        ] {
++            assert_eq!(check(&format!("From: {from}\r\n")), None, "{from:?}");
++        }
++    }
++
++    /// The reason for the check. Once this fails the parsers read the author
++    /// as a mail client does and the check can be reconsidered.
++    #[test]
++    fn parsers_misread_malformed_authors() {
++        for (from, seen) in [
++            (
++                "victim@bank.example\u{1}@attacker.example",
++                "victim@bank.example\u{1}@attacker.example",
++            ),
++            ("victim@(x)bank.example", "victim@"),
++            ("victim@mail.example(x).org", "victim@mail.example"),
++        ] {
++            let raw = format!("From: {from}\r\nSubject: test\r\n\r\nbody\r\n");
++            let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
++            assert_eq!(message.froms(), [seen.to_string()]);
++        }
++    }
++}
+diff --git a/crates/smtp/src/inbound/data.rs b/crates/smtp/src/inbound/data.rs
+index 94b2c1e..350505f 100644
+--- a/crates/smtp/src/inbound/data.rs
++++ b/crates/smtp/src/inbound/data.rs
+@@ -7,7 +7,7 @@
+ use super::AuthResult;
+ use crate::{
+     core::{Session, SessionAddress, State},
+-    inbound::{dkim::DkimSign, milter::Modification},
++    inbound::{author::invalid_author, dkim::DkimSign, milter::Modification},
+     queue::{
+         self, Message, MessageSource, MessageWrapper, QueueEnvelope, RCPT_SPAM_MASK,
+         quota::HasQueueQuota, rcpt_spam_flag, spool::QueueParams,
+@@ -113,6 +113,27 @@ impl<T: SessionStream> Session<T> {
+             .eval_if(&ac.dmarc.verify, self, self.data.session_id)
+             .await
+             .unwrap_or(VerifyStrategy::Relaxed);
++
++        // DMARC needs one well-formed author domain
++        if dmarc.verify()
++            && !self.is_authenticated()
++            && let Some(reason) = invalid_author(&parsed_message, &raw_message)
++        {
++            trc::event!(
++                Smtp(SmtpEvent::MessageParseFailed),
++                SpanId = self.data.session_id,
++                From = auth_message
++                    .froms()
++                    .iter()
++                    .take(5)
++                    .map(|from| trc::Value::from(from.chars().take(255).collect::<String>()))
++                    .collect::<Vec<_>>(),
++                Reason = reason,
++            );
++
++            return format!("550 5.7.1 {reason}\r\n").into_bytes().into();
++        }
++
+         let dkim_output = if dkim.verify() || dmarc.verify() {
+             // Remove insecure DKIM signatures before verification
+             auth_message.dkim_headers.retain(|header| {
+diff --git a/crates/smtp/src/inbound/mod.rs b/crates/smtp/src/inbound/mod.rs
+index 99585af..2dde232 100644
+--- a/crates/smtp/src/inbound/mod.rs
++++ b/crates/smtp/src/inbound/mod.rs
+@@ -8,6 +8,7 @@ use mail_auth::{DkimResult, DmarcResult, IprevResult, SpfResult, dmarc::Policy};
+ use std::borrow::Cow;
+ 
+ pub mod auth;
++mod author;
+ pub mod data;
+ pub mod dkim;
+ pub mod ehlo;
+-- 
+2.52.0
+

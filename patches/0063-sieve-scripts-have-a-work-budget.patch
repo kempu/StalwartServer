@@ -1,0 +1,2137 @@
+From de533b0f25655be247c6f9f627fa1ee3593c9f49 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:53:36 +0200
+Subject: [PATCH 63/64] sieve: scripts have a work budget, users' regexes do
+ not backtrack
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A script was limited in the instructions it runs, not in what one of
+them costs, and that grows with the message and the pattern: a match
+against "*?*?…", a list of thousands of values, a text that a
+replacement makes longer each time, or a regular expression that
+backtracks kept a thread busy for minutes for each message. A few such
+messages stop delivery for everyone.
+
+- Each run has one budget, about one unit for a byte looked at, that
+  every search, copy, comparison and regular expression draws from. The
+  functions the server adds draw from it too. A script that uses it up
+  ends with "CPU limit reached", and the message is kept in the Inbox.
+- Compiling a script has the same budget.
+- Regular expressions of users' scripts run on an engine that takes
+  linear time. The library hands it most patterns, but one with a word
+  boundary went to its backtracking engine; that now goes to the linear
+  engine too. A pattern that needs backtracking (look-around, a
+  back-reference, an atomic group or possessive quantifier, \K, \G, \R,
+  \Z, a conditional) or is too complex is refused when the script is
+  saved, and ends a script saved before, keeping the message. The
+  administrator's own scripts may still use them.
+- A notification by mail counts as an outgoing message, as a redirect
+  and a vacation reply do, and has at most 16 recipients.
+- A script answers no automated mail again. The header parser came to
+  know Auto-Submitted by name, and the check that keeps vacation replies
+  and notifications from answering each other looked for it among the
+  unknown headers only.
+- Removing headers and parts takes linear time.
+---
+ Cargo.lock                                    |   2 +
+ crates/common/src/config/mailstore/scripts.rs |   2 +
+ crates/common/src/scripts/functions/array.rs  |  18 +-
+ crates/common/src/scripts/functions/text.rs   |  28 ++-
+ crates/sieve-rs/Cargo.toml                    |   2 +
+ .../src/compiler/grammar/instruction.rs       |   2 +
+ crates/sieve-rs/src/compiler/grammar/mod.rs   |   3 +-
+ crates/sieve-rs/src/compiler/mod.rs           |  17 +-
+ crates/sieve-rs/src/lib.rs                    |   4 +
+ crates/sieve-rs/src/regex.rs                  | 227 +++++++++++++++++
+ .../src/runtime/actions/action_convert.rs     |  16 +-
+ .../src/runtime/actions/action_editheader.rs  |  17 +-
+ .../src/runtime/actions/action_flags.rs       |  28 ++-
+ .../src/runtime/actions/action_mime.rs        |  19 +-
+ .../src/runtime/actions/action_notify.rs      |  18 +-
+ .../src/runtime/actions/action_set.rs         |  29 ++-
+ .../src/runtime/actions/action_vacation.rs    |  19 +-
+ crates/sieve-rs/src/runtime/context.rs        |  22 +-
+ crates/sieve-rs/src/runtime/eval.rs           |  35 ++-
+ crates/sieve-rs/src/runtime/expression.rs     |  16 +-
+ .../sieve-rs/src/runtime/hardening_tests.rs   | 229 +++++++++++++++++-
+ crates/sieve-rs/src/runtime/mod.rs            |  12 +
+ .../sieve-rs/src/runtime/tests/comparator.rs  |  76 +++---
+ crates/sieve-rs/src/runtime/tests/glob.rs     |  15 +-
+ crates/sieve-rs/src/runtime/tests/mime.rs     |   6 +-
+ crates/sieve-rs/src/runtime/tests/mod.rs      |  13 +-
+ .../src/runtime/tests/test_address.rs         |  10 +-
+ .../sieve-rs/src/runtime/tests/test_body.rs   |   7 +
+ .../sieve-rs/src/runtime/tests/test_date.rs   |   7 +-
+ .../src/runtime/tests/test_duplicate.rs       |   3 +-
+ .../src/runtime/tests/test_envelope.rs        |  10 +-
+ .../sieve-rs/src/runtime/tests/test_exists.rs |   7 +-
+ .../src/runtime/tests/test_hasflag.rs         |   2 +
+ .../sieve-rs/src/runtime/tests/test_header.rs |  29 ++-
+ .../sieve-rs/src/runtime/tests/test_string.rs |  10 +-
+ crates/sieve-rs/src/runtime/work.rs           |  87 +++++++
+ 36 files changed, 916 insertions(+), 131 deletions(-)
+ create mode 100644 crates/sieve-rs/src/regex.rs
+ create mode 100644 crates/sieve-rs/src/runtime/work.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index a987531..7cf65f8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7882,6 +7882,8 @@ dependencies = [
+  "hashify",
+  "mail-builder 0.5.0",
+  "mail-parser",
++ "regex",
++ "regex-syntax",
+  "rkyv",
+  "serde",
+ ]
+diff --git a/crates/common/src/config/mailstore/scripts.rs b/crates/common/src/config/mailstore/scripts.rs
+index 0337407..0af0a2b 100644
+--- a/crates/common/src/config/mailstore/scripts.rs
++++ b/crates/common/src/config/mailstore/scripts.rs
+@@ -63,6 +63,7 @@ impl Scripting {
+             .with_max_local_variables(untrusted.max_local_vars as usize)
+             .with_max_header_size(untrusted.max_header_size as usize)
+             .with_max_includes(untrusted.max_includes as usize)
++            .with_linear_regex(true)
+             .register_functions(&mut fnc_map_untrusted);
+ 
+         // Parse untrusted runtime
+@@ -75,6 +76,7 @@ impl Scripting {
+             .with_max_received_headers(usize::MAX) // This is set to usize::MAX here, but the actual limit is enforced during ingestion.
+             .with_max_header_size(untrusted.max_header_size as usize)
+             .with_max_out_messages(untrusted.max_out_messages as usize)
++            .with_linear_regex(true)
+             .with_default_vacation_expiry(untrusted.default_expiry_vacation.into_inner().as_secs())
+             .with_default_duplicate_expiry(
+                 untrusted.default_expiry_duplicate.into_inner().as_secs(),
+diff --git a/crates/common/src/scripts/functions/array.rs b/crates/common/src/scripts/functions/array.rs
+index 5d854f0..5b8c026 100644
+--- a/crates/common/src/scripts/functions/array.rs
++++ b/crates/common/src/scripts/functions/array.rs
+@@ -6,7 +6,10 @@
+ 
+ use std::collections::{HashMap, HashSet};
+ 
+-use sieve::{Context, runtime::Variable};
++use sieve::{
++    Context,
++    runtime::{Variable, work},
++};
+ 
+ pub fn fn_count<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+     match &v[0] {
+@@ -36,6 +39,9 @@ pub fn fn_sort<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+ pub fn fn_dedup<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+     let arr = v[0].to_array();
+     let mut result = Vec::with_capacity(arr.len());
++    if !work::charge(compare_cost(&arr, &arr)) {
++        return result.into();
++    }
+ 
+     for item in arr.iter() {
+         if !result.contains(item) {
+@@ -139,13 +145,21 @@ pub fn fn_jaccard_similarity<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variab
+ 
+ pub fn fn_is_intersect<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+     match (&v[0], &v[1]) {
+-        (Variable::Array(a), Variable::Array(b)) => a.iter().any(|x| b.contains(x)),
++        (Variable::Array(a), Variable::Array(b)) => {
++            work::charge(compare_cost(a, b)) && a.iter().any(|x| b.contains(x))
++        }
+         (Variable::Array(a), item) | (item, Variable::Array(a)) => a.contains(item),
+         _ => false,
+     }
+     .into()
+ }
+ 
++/// What it takes to compare each item of `a` with each item of `b`
++fn compare_cost(a: &[Variable], b: &[Variable]) -> usize {
++    let one = b.iter().map(|item| 1 + item.len() / 16).sum::<usize>();
++    a.len().saturating_mul(one)
++}
++
+ pub fn fn_winnow<'x>(_: &'x Context<'x>, mut v: Vec<Variable>) -> Variable {
+     match v.remove(0) {
+         Variable::Array(a) => a
+diff --git a/crates/common/src/scripts/functions/text.rs b/crates/common/src/scripts/functions/text.rs
+index fb411fe..d05d1ac 100644
+--- a/crates/common/src/scripts/functions/text.rs
++++ b/crates/common/src/scripts/functions/text.rs
+@@ -5,10 +5,16 @@
+  */
+ 
+ use mail_parser::decoders::html::html_to_text;
+-use sieve::{Context, runtime::Variable};
++use sieve::{
++    Context,
++    runtime::{Variable, work},
++};
+ 
+ use super::ApplyString;
+ 
++/// What the script pays for each piece a text is cut into, about its size in memory
++const PIECE_COST: usize = 128;
++
+ pub fn fn_trim<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+     v[0].transform(|s| Variable::from(s.trim()))
+ }
+@@ -140,6 +146,7 @@ pub fn fn_ends_with<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+ 
+ pub fn fn_lines<'x>(_: &'x Context<'x>, mut v: Vec<Variable>) -> Variable {
+     match v.remove(0) {
++        Variable::String(s) if !work::charge(s.lines().count() * PIECE_COST) => Variable::default(),
+         Variable::String(s) => s
+             .lines()
+             .map(|s| Variable::from(s.to_string()))
+@@ -177,16 +184,24 @@ pub fn fn_strip_suffix<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+ }
+ 
+ pub fn fn_split<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+-    v[0].to_string()
+-        .split(v[1].to_string().as_ref())
++    let text = v[0].to_string();
++    let separator = v[1].to_string();
++    if !work::charge(text.matches(separator.as_ref()).count() * PIECE_COST) {
++        return Variable::default();
++    }
++    text.split(separator.as_ref())
+         .map(|s| Variable::from(s.to_string()))
+         .collect::<Vec<_>>()
+         .into()
+ }
+ 
+ pub fn fn_rsplit<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+-    v[0].to_string()
+-        .rsplit(v[1].to_string().as_ref())
++    let text = v[0].to_string();
++    let separator = v[1].to_string();
++    if !work::charge(text.matches(separator.as_ref()).count() * PIECE_COST) {
++        return Variable::default();
++    }
++    text.rsplit(separator.as_ref())
+         .map(|s| Variable::from(s.to_string()))
+         .collect::<Vec<_>>()
+         .into()
+@@ -200,6 +215,9 @@ pub fn fn_split_n<'x>(_: &'x Context<'x>, v: Vec<Variable>) -> Variable {
+ 
+     let mut s = value.as_ref();
+     for _ in 0..num {
++        if !work::charge(PIECE_COST) {
++            break;
++        }
+         if let Some((a, b)) = s.split_once(arg.as_ref()) {
+             result.push(Variable::from(a.to_string()));
+             s = b;
+diff --git a/crates/sieve-rs/Cargo.toml b/crates/sieve-rs/Cargo.toml
+index bc2e3dc..72f5c9a 100644
+--- a/crates/sieve-rs/Cargo.toml
++++ b/crates/sieve-rs/Cargo.toml
+@@ -21,6 +21,8 @@ mail-builder = { version = "0.5" }
+ hashify = { version = "0.2" }
+ ahash = { version = "0.8.0" }
+ fancy-regex = "0.19.0"
++regex = "1.13"
++regex-syntax = "0.8"
+ arc-swap = "1.7.1"
+ rkyv = { version = "0.8", optional = true }
+ serde = { version = "1.0", features = ["derive", "rc"], optional = true }
+diff --git a/crates/sieve-rs/src/compiler/grammar/instruction.rs b/crates/sieve-rs/src/compiler/grammar/instruction.rs
+index f68b92c..2687a55 100644
+--- a/crates/sieve-rs/src/compiler/grammar/instruction.rs
++++ b/crates/sieve-rs/src/compiler/grammar/instruction.rs
+@@ -13,6 +13,7 @@ use crate::{
+         grammar::{MatchType, test::Test},
+         lexer::{Token, tokenizer::Tokenizer, word::Word},
+     },
++    runtime::work::{Budget, MAX_WORK},
+ };
+ 
+ use super::{
+@@ -150,6 +151,7 @@ impl Compiler {
+             });
+         }
+ 
++        let _budget = Budget::lend(MAX_WORK, self.linear_regex);
+         let mut state = CompilerState {
+             compiler: self,
+             tokens: Tokenizer::new(self, script),
+diff --git a/crates/sieve-rs/src/compiler/grammar/mod.rs b/crates/sieve-rs/src/compiler/grammar/mod.rs
+index 564a535..23659b6 100644
+--- a/crates/sieve-rs/src/compiler/grammar/mod.rs
++++ b/crates/sieve-rs/src/compiler/grammar/mod.rs
+@@ -12,6 +12,7 @@ use super::{
+     CompileError, ErrorType, Regex, Value,
+     lexer::{Token, tokenizer::TokenInfo, word::Word},
+ };
++use crate::regex::CompiledRegex;
+ 
+ pub mod actions;
+ pub mod expr;
+@@ -483,7 +484,7 @@ impl CompilerState<'_> {
+         if matches!(match_type, MatchType::Regex(_)) {
+             for key in key_list {
+                 if let Value::Text(expr) = key {
+-                    match fancy_regex::Regex::new(expr) {
++                    match CompiledRegex::new(expr) {
+                         Ok(regex) => {
+                             *key = Value::Regex(Regex::new(expr.to_string(), regex));
+                         }
+diff --git a/crates/sieve-rs/src/compiler/mod.rs b/crates/sieve-rs/src/compiler/mod.rs
+index d04ec83..f407a4c 100644
+--- a/crates/sieve-rs/src/compiler/mod.rs
++++ b/crates/sieve-rs/src/compiler/mod.rs
+@@ -8,7 +8,7 @@ use self::{
+     grammar::{AddressPart, Capability},
+     lexer::tokenizer::TokenInfo,
+ };
+-use crate::{Compiler, Envelope, FunctionMap, runtime::RuntimeError};
++use crate::{Compiler, Envelope, FunctionMap, regex::CompiledRegex, runtime::RuntimeError};
+ use ahash::AHashMap;
+ use arc_swap::ArcSwap;
+ use mail_parser::HeaderName;
+@@ -127,7 +127,7 @@ pub struct Regex {
+ }
+ 
+ #[derive(Debug, Clone)]
+-pub struct LazyRegex(pub Arc<ArcSwap<Option<fancy_regex::Regex>>>);
++pub struct LazyRegex(pub Arc<ArcSwap<Option<CompiledRegex>>>);
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ #[cfg_attr(
+@@ -322,6 +322,7 @@ impl Compiler {
+             max_includes: 6,
+             functions: AHashMap::new(),
+             no_capability_check: false,
++            linear_regex: false,
+         }
+     }
+ 
+@@ -420,6 +421,16 @@ impl Compiler {
+         self
+     }
+ 
++    /// Refuse regular expressions that need backtracking
++    pub fn set_linear_regex(&mut self, value: bool) {
++        self.linear_regex = value;
++    }
++
++    pub fn with_linear_regex(mut self, value: bool) -> Self {
++        self.linear_regex = value;
++        self
++    }
++
+     pub fn with_no_capability_check(mut self, value: bool) -> Self {
+         self.no_capability_check = value;
+         self
+@@ -488,7 +499,7 @@ impl Default for LazyRegex {
+ }
+ 
+ impl Regex {
+-    pub fn new(expr: String, regex: fancy_regex::Regex) -> Self {
++    pub fn new(expr: String, regex: CompiledRegex) -> Self {
+         Self {
+             expr,
+             regex: LazyRegex(Arc::new(ArcSwap::new(Arc::new(Some(regex))))),
+diff --git a/crates/sieve-rs/src/lib.rs b/crates/sieve-rs/src/lib.rs
+index 827f95b..dbfe5a9 100644
+--- a/crates/sieve-rs/src/lib.rs
++++ b/crates/sieve-rs/src/lib.rs
+@@ -18,6 +18,7 @@ use mail_parser::{HeaderName, Message};
+ use runtime::{Variable, context::ScriptStack};
+ 
+ pub mod compiler;
++pub mod regex;
+ pub mod runtime;
+ 
+ pub(crate) const MAX_MATCH_VARIABLES: u32 = 63;
+@@ -52,6 +53,7 @@ pub struct Compiler {
+     pub(crate) max_header_size: usize,
+     pub(crate) max_includes: usize,
+     pub(crate) no_capability_check: bool,
++    pub(crate) linear_regex: bool,
+ 
+     // Functions
+     pub(crate) functions: AHashMap<String, (u32, u32)>,
+@@ -84,6 +86,7 @@ pub struct Runtime {
+     pub(crate) max_received_headers: usize,
+     pub(crate) max_header_size: usize,
+     pub(crate) max_out_messages: usize,
++    pub(crate) linear_regex: bool,
+ 
+     pub(crate) default_vacation_expiry: u64,
+     pub(crate) default_duplicate_expiry: u64,
+@@ -132,6 +135,7 @@ pub struct Context<'x> {
+     pub(crate) num_redirects: usize,
+     pub(crate) num_instructions: usize,
+     pub(crate) num_out_messages: usize,
++    pub(crate) work_left: usize,
+ }
+ 
+ #[derive(Debug, Clone, Eq, PartialEq, Hash)]
+diff --git a/crates/sieve-rs/src/regex.rs b/crates/sieve-rs/src/regex.rs
+new file mode 100644
+index 0000000..1faa09e
+--- /dev/null
++++ b/crates/sieve-rs/src/regex.rs
+@@ -0,0 +1,227 @@
++/*
++ * SPDX-License-Identifier: AGPL-3.0-only
++ */
++
++use std::fmt::Display;
++
++use fancy_regex::{Assertion, Expr};
++use regex_syntax::{
++    ParserBuilder,
++    hir::{Class, Hir, HirKind},
++};
++
++use crate::runtime::work;
++
++const SIZE_LIMIT: usize = 1 << 20;
++const MAX_PATTERN_WEIGHT: usize = 1 << 16;
++
++/// Compiling costs far more for each unit of weight than matching
++const COMPILE_COST: usize = 64;
++
++#[derive(Debug, Clone)]
++pub struct CompiledRegex {
++    engine: Engine,
++    match_cost: usize,
++}
++
++#[derive(Debug, Clone)]
++enum Engine {
++    Linear(regex::Regex),
++    /// Hands everything it can to the linear engine, and backtracks for the rest
++    Fancy {
++        regex: fancy_regex::Regex,
++        is_backtracking: bool,
++    },
++}
++
++#[derive(Debug)]
++pub enum RegexError {
++    Syntax(String),
++    Backtracking,
++    TooComplex,
++}
++
++impl CompiledRegex {
++    pub(crate) fn new(pattern: &str) -> Result<Self, RegexError> {
++        let tree = Expr::parse_tree(pattern).map_err(|err| RegexError::Syntax(err.to_string()))?;
++        let mut cost = Cost::default();
++        let (states, weight) = cost.measure(&tree.expr);
++        if weight > MAX_PATTERN_WEIGHT || !work::charge(weight * COMPILE_COST) {
++            return Err(RegexError::TooComplex);
++        }
++
++        // The fancy engine would backtrack for each word boundary
++        let engine = if !cost.has_boundary || cost.needs_backtracking {
++            None
++        } else {
++            regex::RegexBuilder::new(pattern)
++                .size_limit(SIZE_LIMIT)
++                .dfa_size_limit(SIZE_LIMIT)
++                .build()
++                .ok()
++        };
++        let engine = if let Some(regex) = engine {
++            Engine::Linear(regex)
++        } else {
++            let is_backtracking = cost.needs_backtracking || cost.has_boundary;
++            if is_backtracking && work::is_linear_regex() {
++                return Err(RegexError::Backtracking);
++            }
++            Engine::Fancy {
++                regex: fancy_regex::RegexBuilder::new(pattern)
++                    .delegate_size_limit(SIZE_LIMIT)
++                    .delegate_dfa_size_limit(SIZE_LIMIT)
++                    .build()
++                    .map_err(|err| RegexError::Syntax(err.to_string()))?,
++                is_backtracking,
++            }
++        };
++
++        Ok(CompiledRegex {
++            engine,
++            match_cost: states.div_ceil(2),
++        })
++    }
++
++    /// Matches `value` and adds the groups whose bits are set in `positions`
++    pub(crate) fn matches(
++        &self,
++        value: &str,
++        mut positions: u64,
++        captured: &mut Vec<(usize, String)>,
++    ) -> bool {
++        if matches!(
++            &self.engine,
++            Engine::Fancy {
++                is_backtracking: true,
++                ..
++            }
++        ) && work::is_linear_regex()
++        {
++            work::refuse(RegexError::Backtracking.to_string());
++            return true;
++        } else if !work::charge(
++            value
++                .len()
++                .saturating_add(16)
++                .saturating_mul(self.match_cost),
++        ) {
++            return true;
++        }
++
++        if positions == 0 {
++            return match &self.engine {
++                Engine::Linear(regex) => regex.is_match(value),
++                Engine::Fancy { regex, .. } => regex.is_match(value).unwrap_or_default(),
++            };
++        }
++
++        let mut groups = Vec::new();
++        while positions != 0 {
++            let index = 63 - positions.leading_zeros();
++            positions ^= 1 << index;
++            groups.push(index as usize);
++        }
++        let groups: Vec<_> = match &self.engine {
++            Engine::Linear(regex) => {
++                let Some(captures) = regex.captures(value) else {
++                    return false;
++                };
++                groups
++                    .into_iter()
++                    .filter_map(|index| Some((index, captures.get(index)?.as_str())))
++                    .collect()
++            }
++            Engine::Fancy { regex, .. } => {
++                let Ok(Some(captures)) = regex.captures(value) else {
++                    return false;
++                };
++                groups
++                    .into_iter()
++                    .filter_map(|index| Some((index, captures.get(index)?.as_str())))
++                    .collect()
++            }
++        };
++        captured.clear();
++        for (index, group) in groups {
++            if !work::charge(group.len() * work::COPY) {
++                return true;
++            }
++            captured.push((index, group.to_string()));
++        }
++        true
++    }
++}
++
++#[derive(Default)]
++struct Cost {
++    needs_backtracking: bool,
++    has_boundary: bool,
++}
++
++impl Cost {
++    /// Returns how many states an expression has, which is what matching one
++    /// byte can cost, and its weight, which also counts the ranges of classes
++    fn measure(&mut self, expr: &Expr) -> (usize, usize) {
++        match expr {
++            Expr::Repeat { child, lo, hi, .. } => {
++                let times = if *hi == usize::MAX {
++                    lo.saturating_add(1)
++                } else {
++                    (*hi).max(1)
++                };
++                let (states, weight) = self.measure(child);
++                return (states.saturating_mul(times), weight.saturating_mul(times));
++            }
++            Expr::Literal { val, .. } => return (val.len().max(1), val.len().max(1)),
++            Expr::Delegate { inner, casei } => return (1, class_size(inner, *casei)),
++            Expr::Empty
++            | Expr::Any { .. }
++            | Expr::Concat(_)
++            | Expr::Alt(_)
++            | Expr::Group(_)
++            | Expr::Assertion(
++                Assertion::StartText
++                | Assertion::EndText
++                | Assertion::StartLine { .. }
++                | Assertion::EndLine { .. },
++            ) => (),
++            Expr::Assertion(_) => self.has_boundary = true,
++            _ => self.needs_backtracking = true,
++        }
++
++        expr.children_iter()
++            .fold((1, 1), |(states, weight): (usize, usize), child| {
++                let (child_states, child_weight) = self.measure(child);
++                (
++                    states.saturating_add(child_states),
++                    weight.saturating_add(child_weight),
++                )
++            })
++    }
++}
++
++fn class_size(inner: &str, casei: bool) -> usize {
++    match ParserBuilder::new()
++        .case_insensitive(casei)
++        .build()
++        .parse(inner)
++        .map(Hir::into_kind)
++    {
++        Ok(HirKind::Class(Class::Unicode(class))) => class.ranges().len().max(1),
++        Ok(HirKind::Class(Class::Bytes(class))) => class.ranges().len().max(1),
++        _ => 1,
++    }
++}
++
++impl Display for RegexError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            RegexError::Syntax(err) => f.write_str(err),
++            RegexError::Backtracking => {
++                f.write_str("look-around, back-references and atomic groups are not allowed")
++            }
++            RegexError::TooComplex => f.write_str("expression is too complex"),
++        }
++    }
++}
+diff --git a/crates/sieve-rs/src/runtime/actions/action_convert.rs b/crates/sieve-rs/src/runtime/actions/action_convert.rs
+index 923a79c..28a3734 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_convert.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_convert.rs
+@@ -10,7 +10,12 @@ use mail_parser::{
+ };
+ 
+ use crate::{
+-    Context, compiler::grammar::actions::action_convert::Convert, runtime::tests::TestResult,
++    Context,
++    compiler::grammar::actions::action_convert::Convert,
++    runtime::{
++        tests::TestResult,
++        work::{self, COPY},
++    },
+ };
+ 
+ #[derive(Clone, Copy)]
+@@ -48,6 +53,15 @@ impl Convert {
+         } else {
+             return TestResult::Bool(false ^ self.is_not);
+         };
++        let size = ctx
++            .message
++            .parts
++            .iter()
++            .map(|part| 16 + if part.is_text() { part.len() } else { 0 })
++            .sum::<usize>();
++        if !work::charge(size * COPY) {
++            return TestResult::Bool(false);
++        }
+         let mut did_convert = false;
+         for part in ctx.message.parts.iter_mut() {
+             let (new_body, ct) = match (&part.body, conversion) {
+diff --git a/crates/sieve-rs/src/runtime/actions/action_editheader.rs b/crates/sieve-rs/src/runtime/actions/action_editheader.rs
+index 6c4c88b..152b92d 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_editheader.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_editheader.rs
+@@ -17,6 +17,7 @@ use crate::{
+             action_mime::MimeOpts,
+         },
+     },
++    runtime::work,
+ };
+ 
+ impl AddHeader {
+@@ -122,12 +123,21 @@ impl DeleteHeader {
+             },
+         );
+ 
++        if work::is_exhausted() {
++            return;
++        }
++
+         if !deleted_headers.is_empty() {
+             ctx.has_changes = true;
+-            for (part_id, header_pos) in deleted_headers.iter().rev() {
+-                ctx.message.parts[*part_id as usize]
++            for part_headers in deleted_headers.chunk_by(|a, b| a.0 == b.0) {
++                let mut deleted = part_headers.iter().map(|(_, pos)| *pos).peekable();
++                let mut pos = 0;
++                ctx.message.parts[part_headers[0].0 as usize]
+                     .headers
+-                    .remove(*header_pos);
++                    .retain(|_| {
++                        pos += 1;
++                        deleted.next_if_eq(&(pos - 1)).is_none()
++                    });
+             }
+         }
+ 
+@@ -164,6 +174,7 @@ impl<'x> Context<'x> {
+         last: bool,
+     ) {
+         let header_value = header_value.into();
++        work::charge(self.message.parts[part_id as usize].headers.len() * 8);
+         self.message_size += header_name.len() + header_value.len() + 4;
+         let header = Header {
+             name: header_name,
+diff --git a/crates/sieve-rs/src/runtime/actions/action_flags.rs b/crates/sieve-rs/src/runtime/actions/action_flags.rs
+index fe8d253..d210c62 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_flags.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_flags.rs
+@@ -10,6 +10,7 @@ use crate::{
+         Value, VariableType,
+         grammar::actions::action_flags::{Action, EditFlags},
+     },
++    runtime::work::{self, COPY},
+ };
+ 
+ impl EditFlags {
+@@ -24,6 +25,9 @@ impl EditFlags {
+                 let mut flags_lc = Vec::new();
+                 let mut flags = String::new();
+                 ctx.tokenize_flags(&self.flags, |flag| {
++                    if !work::charge_search(flags_lc.len(), flag.len()) {
++                        return true;
++                    }
+                     let flag_lc = flag.to_lowercase();
+                     if !flags_lc.contains(&flag_lc) {
+                         if !flags.is_empty() {
+@@ -34,7 +38,9 @@ impl EditFlags {
+                     }
+                     false
+                 });
+-                ctx.set_variable(var_name, flags.into());
++                if !work::is_exhausted() {
++                    ctx.set_variable(var_name, flags.into());
++                }
+             }
+             Action::Add => {
+                 let mut new_flags = ctx
+@@ -48,6 +54,9 @@ impl EditFlags {
+                     .collect::<Vec<_>>();
+ 
+                 ctx.tokenize_flags(&self.flags, |flag| {
++                    if !work::charge_search(current_flags.len(), flag.len()) {
++                        return true;
++                    }
+                     let flag_lc = flag.to_lowercase();
+                     if !current_flags.contains(&flag_lc) {
+                         if !new_flags.is_empty() {
+@@ -58,7 +67,9 @@ impl EditFlags {
+                     }
+                     false
+                 });
+-                ctx.set_variable(var_name, new_flags.into());
++                if !work::is_exhausted() {
++                    ctx.set_variable(var_name, new_flags.into());
++                }
+             }
+             Action::Remove => {
+                 let mut current_flags = Vec::new();
+@@ -73,6 +84,9 @@ impl EditFlags {
+                     current_flags_lc.push(flag.to_lowercase());
+                 }
+                 ctx.tokenize_flags(&self.flags, |flag| {
++                    if !work::charge_search(current_flags.len(), flag.len()) {
++                        return true;
++                    }
+                     let flag = flag.to_lowercase();
+                     if let Some(pos) = current_flags_lc.iter().position(|lflag| lflag == &flag) {
+                         current_flags.swap_remove(pos);
+@@ -80,7 +94,9 @@ impl EditFlags {
+                     }
+                     false
+                 });
+-                ctx.set_variable(var_name, current_flags.join(" ").into());
++                if !work::is_exhausted() {
++                    ctx.set_variable(var_name, current_flags.join(" ").into());
++                }
+             }
+         }
+     }
+@@ -113,6 +129,7 @@ impl Context<'_> {
+     pub(crate) fn get_local_flags(&self, strings: &[Value]) -> Vec<String> {
+         let mut flags = Vec::new();
+         self.tokenize_flags(strings, |flag| {
++            work::charge((flag.len() + 24) * COPY);
+             flags.push(flag.to_string());
+             false
+         });
+@@ -124,7 +141,10 @@ impl Context<'_> {
+             Some(flags) if !flags.is_empty() => flags
+                 .to_string()
+                 .split(' ')
+-                .map(|s| s.to_string())
++                .map(|flag| {
++                    work::charge((flag.len() + 24) * COPY);
++                    flag.to_string()
++                })
+                 .collect::<Vec<String>>(),
+             _ => Vec::new(),
+         }
+diff --git a/crates/sieve-rs/src/runtime/actions/action_mime.rs b/crates/sieve-rs/src/runtime/actions/action_mime.rs
+index efb90fc..7744445 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_mime.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_mime.rs
+@@ -4,8 +4,6 @@
+  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+  */
+ 
+-use std::cmp::Reverse;
+-
+ use mail_parser::{
+     Encoding, HeaderName, Message, MessagePart, PartType, decoders::html::html_to_text,
+ };
+@@ -16,6 +14,7 @@ use crate::{
+         VariableType,
+         grammar::actions::action_mime::{Enclose, ExtractText, Replace},
+     },
++    runtime::work::{self, COPY},
+ };
+ 
+ use super::action_editheader::RemoveCrLf;
+@@ -26,10 +25,12 @@ impl Replace {
+     pub(crate) fn exec(&self, ctx: &mut Context) {
+         // Delete children parts
+         let mut part_ids = ctx.find_nested_parts_ids(false);
+-        part_ids.sort_unstable_by_key(|a| Reverse(*a));
+-        for part_id in part_ids {
+-            ctx.message.parts.remove(part_id as usize);
+-        }
++        part_ids.sort_unstable();
++        let mut part_id = 0;
++        ctx.message.parts.retain(|_| {
++            part_id += 1;
++            part_ids.binary_search(&(part_id - 1)).is_err()
++        });
+         ctx.has_changes = true;
+ 
+         // Update part
+@@ -316,6 +317,7 @@ impl ExtractText {
+         if !ctx.part_iter_stack.is_empty() {
+             match ctx.message.parts.get(ctx.part as usize).map(|p| &p.body) {
+                 Some(PartType::Text(text)) => {
++                    work::charge(text.len() * COPY);
+                     value = if let Some(first) = &self.first {
+                         text.chars().take(*first).collect()
+                     } else {
+@@ -323,6 +325,7 @@ impl ExtractText {
+                     };
+                 }
+                 Some(PartType::Html(html)) => {
++                    work::charge(html.len() * COPY);
+                     value = if let Some(first) = &self.first {
+                         html_to_text(html.as_ref()).chars().take(*first).collect()
+                     } else {
+@@ -337,6 +340,9 @@ impl ExtractText {
+                     value = modifier.apply(&value, ctx);
+                 }
+             }
++            if work::is_exhausted() {
++                return;
++            }
+         }
+ 
+         match &self.name {
+@@ -371,6 +377,7 @@ impl Context<'_> {
+             self.last_message_id += 1;
+             self.main_message_id = self.last_message_id;
+             self.has_changes = false;
++            work::charge(self.message_size * COPY);
+             let message = self.build_message();
+             Some(Event::CreatedMessage {
+                 message_id: self.main_message_id,
+diff --git a/crates/sieve-rs/src/runtime/actions/action_notify.rs b/crates/sieve-rs/src/runtime/actions/action_notify.rs
+index 5764422..2840d77 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_notify.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_notify.rs
+@@ -20,11 +20,18 @@ use super::{
+     action_vacation::{MAX_SUBJECT_LEN, write_header},
+ };
+ 
++/// How many addresses one notification may go to
++const MAX_RECIPIENTS: usize = 16;
++
+ impl Notify {
+     pub(crate) fn exec(&self, ctx: &mut Context) {
++        if ctx.num_out_messages >= ctx.runtime.max_out_messages {
++            return;
++        }
++
+         // Do not notify on Auto-Submitted messages
+         for header in &ctx.message.parts[0].headers {
+-            if matches!(&header.name, HeaderName::Other(name) if name.eq_ignore_ascii_case("Auto-Submitted"))
++            if header.name == HeaderName::AutoSubmitted
+                 && header
+                     .value
+                     .as_text()
+@@ -42,8 +49,7 @@ impl Notify {
+         };
+ 
+         let has_fcc = self.fcc.is_some();
+-        let is_mailto = scheme.eq_ignore_ascii_case("mailto")
+-            && ctx.num_out_messages < ctx.runtime.max_out_messages;
++        let is_mailto = scheme.eq_ignore_ascii_case("mailto");
+         let mut events = Vec::with_capacity(3);
+ 
+         if is_mailto || has_fcc {
+@@ -261,8 +267,8 @@ impl Notify {
+                     .or_else(|| ctx.message.subject().map(|s| s.to_string()))
+                     .unwrap_or_default(),
+             });
+-            ctx.num_out_messages += 1;
+         }
++        ctx.num_out_messages += 1;
+ 
+         if let Some(fcc) = &self.fcc {
+             // File carbon copy
+@@ -567,6 +573,10 @@ fn insert_address(params: &mut MailtoMessage, name: HeaderName, value: String) -
+         .chain(params.bcc.iter())
+         .any(|v| v.eq_ignore_ascii_case(&value))
+     {
++        if params.to.len() + params.cc.len() + params.bcc.len() >= MAX_RECIPIENTS {
++            return None;
++        }
++
+         match name {
+             HeaderName::To => {
+                 params.to.push(value);
+diff --git a/crates/sieve-rs/src/runtime/actions/action_set.rs b/crates/sieve-rs/src/runtime/actions/action_set.rs
+index a9c3996..db5e6f7 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_set.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_set.rs
+@@ -10,7 +10,10 @@ use crate::{
+         VariableType,
+         grammar::actions::action_set::{Modifier, Set},
+     },
+-    runtime::Variable,
++    runtime::{
++        Variable,
++        work::{self, COPY},
++    },
+ };
+ use std::fmt::Write;
+ 
+@@ -20,6 +23,9 @@ impl Set {
+         for modifier in &self.modifiers {
+             value = modifier.apply(value.to_string().as_ref(), ctx).into();
+         }
++        if work::is_exhausted() {
++            return;
++        }
+ 
+         ctx.set_variable(&self.name, value);
+     }
+@@ -89,6 +95,9 @@ impl Context<'_> {
+ 
+ impl Modifier {
+     pub(crate) fn apply(&self, input: &str, ctx: &Context) -> String {
++        if !work::charge(input.len() * COPY) {
++            return String::new();
++        }
+         let max_len = ctx.runtime.max_variable_size;
+         match self {
+             Modifier::Lower => input.to_lowercase(),
+@@ -190,10 +199,20 @@ impl Modifier {
+                 }
+                 result
+             }
+-            Modifier::Replace { find, replace } => input.replace(
+-                ctx.eval_value(find).to_string().as_ref(),
+-                ctx.eval_value(replace).to_string().as_ref(),
+-            ),
++            Modifier::Replace { find, replace } => {
++                let find = ctx.eval_value(find);
++                let find = find.to_string();
++                let replace = ctx.eval_value(replace);
++                let replace = replace.to_string();
++                let added_len = input
++                    .matches(find.as_ref())
++                    .count()
++                    .saturating_mul(replace.len());
++                if !work::charge(added_len.saturating_mul(COPY)) {
++                    return String::new();
++                }
++                input.replace(find.as_ref(), replace.as_ref())
++            }
+         }
+     }
+ }
+diff --git a/crates/sieve-rs/src/runtime/actions/action_vacation.rs b/crates/sieve-rs/src/runtime/actions/action_vacation.rs
+index a2526fd..7aaebf4 100644
+--- a/crates/sieve-rs/src/runtime/actions/action_vacation.rs
++++ b/crates/sieve-rs/src/runtime/actions/action_vacation.rs
+@@ -103,16 +103,17 @@ impl TestVacation {
+                 HeaderName::Received => {
+                     received_count += 1;
+                 }
++                HeaderName::AutoSubmitted => {
++                    if header
++                        .value
++                        .as_text()
++                        .is_none_or(|v| !v.eq_ignore_ascii_case("no"))
++                    {
++                        return TestResult::Bool(false);
++                    }
++                }
+                 HeaderName::Other(header_name) => {
+-                    if header_name.eq_ignore_ascii_case("Auto-Submitted") {
+-                        if header
+-                            .value
+-                            .as_text()
+-                            .is_none_or(|v| !v.eq_ignore_ascii_case("no"))
+-                        {
+-                            return TestResult::Bool(false);
+-                        }
+-                    } else if header_name.eq_ignore_ascii_case("X-Auto-Response-Suppress") {
++                    if header_name.eq_ignore_ascii_case("X-Auto-Response-Suppress") {
+                         if header.value.as_text().is_some_and(|v| {
+                             v.to_ascii_lowercase()
+                                 .split(',')
+diff --git a/crates/sieve-rs/src/runtime/context.rs b/crates/sieve-rs/src/runtime/context.rs
+index 7e23d29..067a07e 100644
+--- a/crates/sieve-rs/src/runtime/context.rs
++++ b/crates/sieve-rs/src/runtime/context.rs
+@@ -19,6 +19,7 @@ use super::{
+     RuntimeError, Variable,
+     actions::action_include::IncludeResult,
+     tests::{TestResult, test_envelope::parse_envelope_address},
++    work::{self, Budget, MAX_WORK},
+ };
+ 
+ #[derive(Clone, Debug)]
+@@ -66,6 +67,7 @@ impl<'x> Context<'x> {
+             num_redirects: 0,
+             num_instructions: 0,
+             num_out_messages: 0,
++            work_left: MAX_WORK,
+             last_message_id: 0,
+             main_message_id: 0,
+             virus_status: VirusStatus::Unknown,
+@@ -73,8 +75,15 @@ impl<'x> Context<'x> {
+         }
+     }
+ 
+-    #[allow(clippy::while_let_on_iterator)]
+     pub fn run(&mut self, input: Input) -> Option<Result<Event, RuntimeError>> {
++        let budget = Budget::lend(self.work_left, self.runtime.linear_regex);
++        let result = self.execute(input);
++        self.work_left = budget.left();
++        result
++    }
++
++    #[allow(clippy::while_let_on_iterator)]
++    fn execute(&mut self, input: Input) -> Option<Result<Event, RuntimeError>> {
+         match input {
+             Input::True => self.test_result ^= true,
+             Input::False => self.test_result ^= false,
+@@ -120,9 +129,16 @@ impl<'x> Context<'x> {
+         'outer: loop {
+             while let Some(instruction) = iter.next() {
+                 self.num_instructions += 1;
+-                if self.num_instructions > self.runtime.cpu_limit {
++                // Most actions go through all headers of the message
++                let num_headers = self.message.parts.first().map_or(0, |p| p.headers.len());
++                if self.num_instructions > self.runtime.cpu_limit
++                    || !work::charge(16 + num_headers * 4)
++                {
+                     self.finish_loop();
+-                    return Some(Err(RuntimeError::CPULimitReached));
++                    return Some(Err(work::take_refused()
++                        .map_or(RuntimeError::CPULimitReached, |reason| {
++                            RuntimeError::ScriptErrorMessage(reason)
++                        })));
+                 }
+                 self.pos += 1;
+ 
+diff --git a/crates/sieve-rs/src/runtime/eval.rs b/crates/sieve-rs/src/runtime/eval.rs
+index 135bfa7..9004215 100644
+--- a/crates/sieve-rs/src/runtime/eval.rs
++++ b/crates/sieve-rs/src/runtime/eval.rs
+@@ -20,10 +20,19 @@ use crate::{
+     },
+ };
+ 
+-use super::Variable;
++use super::{
++    Variable,
++    work::{self, COPY},
++};
+ 
+ impl<'x> Context<'x> {
+     pub(crate) fn variable<'y: 'x>(&'y self, var: &VariableType) -> Option<Variable> {
++        let value = self.find_variable(var);
++        work::charge(value.as_ref().map_or(0, |v| v.len()) * COPY);
++        value
++    }
++
++    fn find_variable<'y: 'x>(&'y self, var: &VariableType) -> Option<Variable> {
+         match var {
+             VariableType::Local(var_num) => self.vars_local.get(*var_num).cloned(),
+             VariableType::Match(var_num) => self.vars_match.get(*var_num).cloned(),
+@@ -47,6 +56,7 @@ impl<'x> Context<'x> {
+                     match &part.body {
+                         PartType::Text(text) => Some(text.as_ref().into()),
+                         PartType::Html(html) if *convert => {
++                            work::charge(html.len());
+                             Some(html_to_text(html.as_ref()).into())
+                         }
+                         _ => None,
+@@ -60,6 +70,7 @@ impl<'x> Context<'x> {
+                     match &part.body {
+                         PartType::Html(html) => Some(html.as_ref().into()),
+                         PartType::Text(text) if *convert => {
++                            work::charge(text.len());
+                             Some(text_to_html(text.as_ref()).into())
+                         }
+                         _ => None,
+@@ -86,6 +97,7 @@ impl<'x> Context<'x> {
+     }
+ 
+     pub(crate) fn eval_value(&self, string: &Value) -> Variable {
++        work::charge(16);
+         match string {
+             Value::Text(text) => Variable::String(text.clone()),
+             Value::Variable(var) => self.variable(var).unwrap_or_default(),
+@@ -110,10 +122,14 @@ impl<'x> Context<'x> {
+                         Value::Regex(_) => (),
+                     }
+                 }
++                work::charge(data.len() * COPY);
+                 data.into()
+             }
+             Value::Number(n) => Variable::from(*n),
+-            Value::Regex(r) => Variable::String(r.expr.clone().into()),
++            Value::Regex(r) => {
++                work::charge(r.expr.len() * COPY);
++                Variable::String(r.expr.clone().into())
++            }
+         }
+     }
+ 
+@@ -121,6 +137,7 @@ impl<'x> Context<'x> {
+         let mut result = Vec::new();
+         let part = self.message.part(self.part)?;
+         let raw = self.message.raw_message();
++        work::charge(part.headers.len() * 4);
+         if !header.name.is_empty() {
+             let mut headers = part
+                 .headers
+@@ -148,6 +165,7 @@ impl<'x> Context<'x> {
+             }
+         } else {
+             for h in &part.headers {
++                work::charge((h.offset_end - h.offset_field) as usize);
+                 match &header.part {
+                     HeaderPart::Raw => {
+                         if let Some(var) = raw
+@@ -185,20 +203,29 @@ impl<'x> Context<'x> {
+ 
+     #[inline(always)]
+     pub(crate) fn eval_values<'z: 'y, 'y>(&'z self, strings: &'y [Value]) -> Vec<Variable> {
+-        strings.iter().map(|s| self.eval_value(s)).collect()
++        strings
++            .iter()
++            .take_while(|_| !work::is_exhausted())
++            .map(|s| self.eval_value(s))
++            .collect()
+     }
+ 
+     #[inline(always)]
+     pub(crate) fn eval_values_owned(&self, strings: &[Value]) -> Vec<String> {
+         strings
+             .iter()
+-            .map(|s| self.eval_value(s).to_string().into_owned())
++            .map(|s| {
++                let value = self.eval_value(s).to_string().into_owned();
++                work::charge(value.len() * COPY);
++                value
++            })
+             .collect()
+     }
+ }
+ 
+ impl<'x> HeaderVariable<'x> {
+     fn eval_part(&self, header: &'x Header<'x>, raw: &'x [u8], result: &mut Vec<Variable>) {
++        work::charge((header.offset_end - header.offset_start) as usize);
+         let var = match &self.part {
+             HeaderPart::Text => match &header.value {
+                 HeaderValue::Text(v) if self.include_single_part() => {
+diff --git a/crates/sieve-rs/src/runtime/expression.rs b/crates/sieve-rs/src/runtime/expression.rs
+index 4dde829..f10fc53 100644
+--- a/crates/sieve-rs/src/runtime/expression.rs
++++ b/crates/sieve-rs/src/runtime/expression.rs
+@@ -8,7 +8,14 @@ use std::{cmp::Ordering, fmt::Display};
+ 
+ use crate::Event;
+ use crate::compiler::grammar::expr::parser::ID_EXTERNAL;
+-use crate::{Context, compiler::Number, runtime::Variable};
++use crate::{
++    Context,
++    compiler::Number,
++    runtime::{
++        Variable,
++        work::{self, COPY},
++    },
++};
+ 
+ use crate::compiler::grammar::expr::{BinaryOperator, Constant, Expression, UnaryOperator};
+ 
+@@ -96,6 +103,13 @@ impl Context<'_> {
+                     self.expr_stack.push(Variable::Array(items.into()));
+                 }
+             }
++
++            let result_len = self.expr_stack.last().map_or(0, |v| v.len());
++            if !work::charge(16 + result_len * COPY) {
++                self.expr_stack.clear();
++                self.expr_pos = 0;
++                return Ok(Variable::default());
++            }
+         }
+ 
+         let result = self.expr_stack.pop().unwrap_or_default();
+diff --git a/crates/sieve-rs/src/runtime/hardening_tests.rs b/crates/sieve-rs/src/runtime/hardening_tests.rs
+index 7874a97..259b2b4 100644
+--- a/crates/sieve-rs/src/runtime/hardening_tests.rs
++++ b/crates/sieve-rs/src/runtime/hardening_tests.rs
+@@ -5,7 +5,7 @@
+ use std::sync::Arc;
+ 
+ use super::RuntimeError;
+-use crate::{Compiler, Envelope, Event, Input, Runtime};
++use crate::{Compiler, Envelope, Event, Input, Runtime, compiler::grammar::Capability};
+ 
+ const MESSAGE: &str = concat!(
+     "From: Sam Rivera <sam@example.org>\r\n",
+@@ -30,8 +30,11 @@ fn run(runtime: &Runtime, script: &str, message: &str) -> (Vec<Event>, Option<Ru
+         input = Input::True;
+         match result {
+             Ok(event) => {
+-                // The answer that lets a reply go out
+-                if matches!(&event, Event::DuplicateId { .. }) {
++                // A reply was not sent before, and lists are empty
++                if matches!(
++                    &event,
++                    Event::DuplicateId { .. } | Event::ListContains { .. }
++                ) {
+                     input = Input::False;
+                 }
+                 events.push(event);
+@@ -65,7 +68,10 @@ fn addresses_cannot_carry_commands() {
+     for (address, sent) in [
+         ("casey@example.net", true),
+         ("\r\n casey@example.net", true),
+-        ("\\\"casey\r\nRCPT TO:<x@example.net>\\\"@example.net", false),
++        (
++            "\\\"casey\r\nRCPT TO:<x@example.net>\\\"@example.net",
++            false,
++        ),
+         ("casey\0@example.net", false),
+     ] {
+         let script = format!("redirect \"{address}\";");
+@@ -114,3 +120,218 @@ fn header_values_cannot_carry_headers() {
+         }
+     }
+ }
++
++/// A body the size a mail server takes
++fn large_message(line: &str) -> String {
++    MESSAGE.to_string() + &line.repeat((4 << 20) / line.len())
++}
++
++fn is_stopped(error: &Option<RuntimeError>) -> bool {
++    matches!(error, Some(RuntimeError::CPULimitReached))
++}
++
++fn is_kept(events: &[Event]) -> bool {
++    matches!(events.last(), Some(Event::Keep { .. }))
++}
++
++const REQUIRE: &str = "require [\"body\", \"copy\", \"editheader\", \"envelope\", \"enotify\", \
++    \"fileinto\", \"foreverypart\", \"imap4flags\", \"mime\", \"extracttext\", \"regex\", \
++    \"replace\", \"variables\", \"extlists\", \"vnd.stalwart.expressions\", \"vnd.stalwart.while\"];\n";
++
++/// A runtime that takes all of `REQUIRE`, as the server's does
++fn extended() -> Runtime {
++    Runtime::new()
++        .with_capability(Capability::Expressions)
++        .with_capability(Capability::While)
++}
++
++#[test]
++fn work_is_limited() {
++    let runtime = extended().with_max_variable_size(4096);
++    let started = std::time::Instant::now();
++
++    for (script, message) in [
++        // Patterns that take pattern times value steps
++        (
++            format!(
++                "if body :raw :matches \"*{}b\" {{ discard; }}",
++                "a?".repeat(2000)
++            ),
++            large_message("aaaaaaaa"),
++        ),
++        (
++            "if body :raw :regex \"(a{0,500}){0,20}b\" { discard; }".to_string(),
++            large_message("aaaaaaaa"),
++        ),
++        // Many plain comparisons
++        (
++            format!(
++                "if body :raw :contains [{}] {{ discard; }}",
++                vec!["\"zzzz\""; 5000].join(",")
++            ),
++            large_message("aaaaaaaa"),
++        ),
++        // Text that grows with each replacement
++        (
++            format!(
++                "foreverypart {{ extracttext :replace \"a\" \"{0}\" :replace \"b\" \"{0}\" \"x\"; }}",
++                "b".repeat(4000)
++            ),
++            large_message("aaaaaaaa"),
++        ),
++        // Going through many headers again and again
++        (
++            "let \"i\" \"0\"; while \"i < 1000\" { let \"i\" \"i + 1\"; \
++             if header :list \"x\" \"a\" { discard; } }"
++                .to_string(),
++            "x: 1\r\n".repeat(200_000) + "\r\n",
++        ),
++        // Building the message again and again
++        (
++            "let \"i\" \"0\"; while \"i < 1000\" { let \"i\" \"i + 1\"; \
++             addheader \"X-A\" \"b\"; fileinto :copy \"x\"; }"
++                .to_string(),
++            large_message("aaaaaaaa"),
++        ),
++    ] {
++        let script = format!("{REQUIRE}{script}");
++        let (events, error) = run(&runtime, &script, &message);
++        assert!(
++            is_stopped(&error),
++            "{error:?} {:.200}",
++            &script[REQUIRE.len()..]
++        );
++        assert!(is_kept(&events), "{:?}", events.last());
++        assert!(messages(&events).len() < 32);
++    }
++
++    assert!(started.elapsed().as_secs() < 120, "{:?}", started.elapsed());
++}
++
++#[test]
++fn ordinary_scripts_are_not_limited() {
++    let rules = (0..100)
++        .map(|rule| {
++            format!(
++                "if anyof (header :regex \"subject\" \"\\\\b(sale|offer){rule}\\\\b\",\n\
++                 address :matches \"from\" \"*@shop{rule}.example\",\n\
++                 body :text :contains \"unsubscribe{rule}\") {{ fileinto \"Offers\"; stop; }}\n"
++            )
++        })
++        .collect::<String>();
++    let script = format!(
++        "{REQUIRE}{rules}if header :regex \"subject\" \"^(L)unch$\" {{ fileinto \"${{1}}\"; }}"
++    );
++    let runtime = extended().with_linear_regex(true);
++    let text = MESSAGE.to_string() + &"Some text and more of it\r\n".repeat(40_000);
++    let attachment = MESSAGE.replace(
++        "\r\n\r\n",
++        "\r\nContent-Type: application/octet-stream\r\n\r\n",
++    ) + &"0123456789abcdef".repeat(1 << 20);
++    for message in [text, attachment] {
++        let (events, error) = run(&runtime, &script, &message);
++        assert!(error.is_none(), "{error:?}");
++        assert!(matches!(
++            events.as_slice(),
++            [Event::FileInto { folder, .. }] if folder == "L"
++        ));
++    }
++}
++
++#[test]
++fn backtracking_is_refused() {
++    let compiler = Compiler::new().with_linear_regex(true);
++    let compile = |pattern: &str| {
++        let pattern = pattern.replace('\\', "\\\\");
++        let script = format!("{REQUIRE}if header :regex \"subject\" \"{pattern}\" {{ discard; }}");
++        compiler.compile(script.as_bytes())
++    };
++
++    for pattern in [
++        r"\bLunch\b",
++        r"^(?:re|fwd?):\s*\w+",
++        r"(?i)\d{1,3}(?:[.,]\d+)*\s?%",
++        r"[[:alpha:]]+|\p{Lu}",
++    ] {
++        assert!(compile(pattern).is_ok(), "{pattern}");
++    }
++    for pattern in [
++        r"(?=x)y",
++        r"(a+)\1",
++        r"(?>a+)b",
++        r"(?<!a)b",
++        r"(\w{200}){200}",
++        r"((((((a{99}){99}){99}){99}){99}){99}){99}",
++    ] {
++        assert!(compile(pattern).is_err(), "{pattern}");
++    }
++
++    // A script from before, or a pattern put together at run time
++    for script in [
++        "if header :regex \"subject\" \"(?=L)unch\" { discard; }",
++        "set \"x\" \"(?=L)\"; if header :regex \"subject\" \"${x}unch\" { discard; }",
++    ] {
++        let runtime = extended().with_linear_regex(true);
++        let (events, error) = run(&runtime, &format!("{REQUIRE}{script}"), MESSAGE);
++        assert!(
++            matches!(&error, Some(RuntimeError::ScriptErrorMessage(err)) if err.contains("look-around")),
++            "{error:?}"
++        );
++        assert!(is_kept(&events));
++
++        let (events, error) = run(&extended(), &format!("{REQUIRE}{script}"), MESSAGE);
++        assert!(error.is_none() && is_kept(&events), "{error:?} {events:?}");
++    }
++}
++
++#[test]
++fn word_boundaries_do_not_backtrack() {
++    let runtime = extended().with_linear_regex(true);
++    let script = format!("{REQUIRE}if body :raw :regex \"\\\\b(a|a|a|a|b)*\\\\bc\" {{ discard; }}");
++    let started = std::time::Instant::now();
++    for _ in 0..20 {
++        let (events, error) = run(
++            &runtime,
++            &script,
++            &(MESSAGE.to_string() + &"a".repeat(20_000)),
++        );
++        assert!(error.is_none() && is_kept(&events), "{error:?} {events:?}");
++    }
++    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
++}
++
++#[test]
++fn automated_mail_is_not_answered() {
++    for script in ["notify \"mailto:casey@example.net\";", "vacation \"Away\";"] {
++        let script = format!("require [\"enotify\", \"vacation\"];\n{script}");
++        for (header, sent) in [
++            ("Auto-Submitted: no", true),
++            ("Auto-Submitted: auto-replied", false),
++        ] {
++            let message = format!("{header}\r\n{MESSAGE}");
++            let (events, _) = run(&Runtime::new(), &script, &message);
++            assert_eq!(is_sent(&events), sent, "{script} {header}");
++        }
++    }
++}
++
++#[test]
++fn notifications_are_limited() {
++    let runtime = extended().with_max_out_messages(3);
++    let script = format!(
++        "{REQUIRE}{}",
++        "notify \"mailto:casey@example.net\";\n".repeat(5)
++    );
++    let (events, _) = run(&runtime, &script, MESSAGE);
++    assert_eq!(messages(&events).len(), 3);
++
++    for (recipients, sent) in [(16, true), (17, false)] {
++        let to = (0..recipients)
++            .map(|n| format!("casey{n}@example.net"))
++            .collect::<Vec<_>>()
++            .join(",");
++        let script = format!("{REQUIRE}set \"to\" \"{to}\"; notify \"mailto:${{to}}\";");
++        let (events, _) = run(&runtime, &script, MESSAGE);
++        assert_eq!(is_sent(&events), sent, "{recipients}");
++    }
++}
+diff --git a/crates/sieve-rs/src/runtime/mod.rs b/crates/sieve-rs/src/runtime/mod.rs
+index 09a7486..62e27a5 100644
+--- a/crates/sieve-rs/src/runtime/mod.rs
++++ b/crates/sieve-rs/src/runtime/mod.rs
+@@ -12,6 +12,7 @@ pub mod expression;
+ mod hardening_tests;
+ pub mod tests;
+ pub mod variables;
++pub mod work;
+ 
+ use ahash::{AHashMap, AHashSet};
+ use mail_parser::HeaderName;
+@@ -361,6 +362,7 @@ impl Runtime {
+             vacation_subject_prefix: "Auto: ".into(),
+             max_header_size: 1024,
+             max_out_messages: 3,
++            linear_regex: false,
+             default_vacation_expiry: 30 * 86400,
+             default_duplicate_expiry: 7 * 86400,
+             local_hostname: "localhost".into(),
+@@ -404,6 +406,16 @@ impl Runtime {
+         self
+     }
+ 
++    /// Refuse regular expressions that need backtracking
++    pub fn set_linear_regex(&mut self, value: bool) {
++        self.linear_regex = value;
++    }
++
++    pub fn with_linear_regex(mut self, value: bool) -> Self {
++        self.linear_regex = value;
++        self
++    }
++
+     pub fn set_max_received_headers(&mut self, size: usize) {
+         self.max_received_headers = size;
+     }
+diff --git a/crates/sieve-rs/src/runtime/tests/comparator.rs b/crates/sieve-rs/src/runtime/tests/comparator.rs
+index c8e6a55..540bbc4 100644
+--- a/crates/sieve-rs/src/runtime/tests/comparator.rs
++++ b/crates/sieve-rs/src/runtime/tests/comparator.rs
+@@ -12,7 +12,8 @@ use crate::{
+         Number, Value,
+         grammar::{Comparator, RelationalMatch},
+     },
+-    runtime::Variable,
++    regex::{CompiledRegex, RegexError},
++    runtime::{Variable, work},
+ };
+ 
+ use super::glob::GlobPattern;
+@@ -24,6 +25,9 @@ pub(crate) trait Comparable {
+ 
+ impl Comparator {
+     pub(crate) fn is(&self, a: &impl Comparable, b: &impl Comparable) -> bool {
++        if !work::charge(16 + (a.to_str().len() + b.to_str().len()) / 4) {
++            return true;
++        }
+         match self {
+             Comparator::Octet => a.to_str() == b.to_str(),
+             Comparator::AsciiNumeric => RelationalMatch::Eq.cmp(&a.to_number(), &b.to_number()),
+@@ -32,6 +36,9 @@ impl Comparator {
+     }
+ 
+     pub(crate) fn contains(&self, haystack: &str, needle: &str) -> bool {
++        if !work::charge(16 + (haystack.len() + needle.len()) / 4) {
++            return true;
++        }
+         needle.is_empty()
+             || match self {
+                 Comparator::Octet => haystack.contains(needle),
+@@ -45,6 +52,9 @@ impl Comparator {
+         a: &impl Comparable,
+         b: &impl Comparable,
+     ) -> bool {
++        if !work::charge(16 + (a.to_str().len() + b.to_str().len()) / 4) {
++            return true;
++        }
+         match self {
+             Comparator::Octet => relation.cmp(a.to_str().as_ref(), b.to_str().as_ref()),
+             Comparator::AsciiNumeric => relation.cmp(&a.to_number(), &b.to_number()),
+@@ -59,6 +69,9 @@ impl Comparator {
+         capture_positions: u64,
+         captured_values: &mut Vec<(usize, String)>,
+     ) -> bool {
++        if !work::charge(16 + value.len() + pattern.len()) {
++            return true;
++        }
+         let pattern = GlobPattern::compile(pattern, matches!(self, Comparator::AsciiCaseMap));
+         match self {
+             Comparator::AsciiCaseMap if capture_positions == 0 => pattern.matches(value),
+@@ -76,31 +89,27 @@ impl Comparator {
+         capture_positions: u64,
+         captured_values: &mut Vec<(usize, String)>,
+     ) -> bool {
+-        if let Value::Regex(regex) = pattern {
++        let compiled = if let Value::Regex(regex) = pattern {
+             let lazy_regex = regex.regex.0.load();
+             if let Some(regex) = lazy_regex.as_ref() {
+-                eval_regex(regex, value, capture_positions, captured_values)
+-            } else {
+-                match fancy_regex::Regex::new(&regex.expr) {
+-                    Ok(fancy_regex) => {
+-                        let result =
+-                            eval_regex(&fancy_regex, value, capture_positions, captured_values);
+-                        regex.regex.0.store(Arc::new(Some(fancy_regex)));
+-                        result
+-                    }
+-                    Err(err) => {
+-                        debug_assert!(false, "Failed to compile regex: {err:?}");
+-                        false
+-                    }
+-                }
++                return regex.matches(value, capture_positions, captured_values);
+             }
++            CompiledRegex::new(&regex.expr).inspect(|compiled| {
++                regex.regex.0.store(Arc::new(Some(compiled.clone())));
++            })
+         } else {
+-            match fancy_regex::Regex::new(pattern_expr.to_string().as_ref()) {
+-                Ok(regex) => eval_regex(&regex, value, capture_positions, captured_values),
+-                Err(err) => {
+-                    debug_assert!(false, "Failed to compile regex: {err:?}");
+-                    false
+-                }
++            CompiledRegex::new(pattern_expr.to_string().as_ref())
++        };
++
++        match compiled {
++            Ok(regex) => regex.matches(value, capture_positions, captured_values),
++            Err(RegexError::Syntax(err)) => {
++                debug_assert!(false, "Failed to compile regex: {err:?}");
++                false
++            }
++            Err(err) => {
++                work::refuse(format!("Regular expression refused: {err}"));
++                true
+             }
+         }
+     }
+@@ -114,29 +123,6 @@ impl Comparator {
+     }
+ }
+ 
+-fn eval_regex(
+-    regex: &fancy_regex::Regex,
+-    value: &str,
+-    mut capture_positions: u64,
+-    captured_values: &mut Vec<(usize, String)>,
+-) -> bool {
+-    if capture_positions == 0 {
+-        regex.is_match(value).unwrap_or_default()
+-    } else if let Ok(Some(captures)) = regex.captures(value) {
+-        captured_values.clear();
+-        while capture_positions != 0 {
+-            let index = 63 - capture_positions.leading_zeros();
+-            capture_positions ^= 1 << index;
+-            if let Some(match_var) = captures.get(index as usize) {
+-                captured_values.push((index as usize, match_var.as_str().to_string()));
+-            }
+-        }
+-        true
+-    } else {
+-        false
+-    }
+-}
+-
+ impl Comparable for Variable {
+     fn to_str(&'_ self) -> Cow<'_, str> {
+         self.to_string()
+diff --git a/crates/sieve-rs/src/runtime/tests/glob.rs b/crates/sieve-rs/src/runtime/tests/glob.rs
+index 1e2185d..eb27fab 100644
+--- a/crates/sieve-rs/src/runtime/tests/glob.rs
++++ b/crates/sieve-rs/src/runtime/tests/glob.rs
+@@ -6,7 +6,10 @@
+ 
+ use std::char::REPLACEMENT_CHARACTER;
+ 
+-use crate::MAX_MATCH_VARIABLES;
++use crate::{MAX_MATCH_VARIABLES, runtime::work};
++
++/// How many steps of a match are paid for at once
++const STEPS: usize = 4096;
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct GlobPattern {
+@@ -77,8 +80,13 @@ impl GlobPattern {
+         let mut nx = 0;
+         let mut next_px = 0;
+         let mut next_nx = 0;
++        let mut steps = 0;
+ 
+         while px < self.pattern.len() || nx < value.len() {
++            steps += 1;
++            if steps % STEPS == 0 && !work::charge(STEPS) {
++                return true;
++            }
+             match self.pattern.get(px) {
+                 Some(PatternChar::Char { char, .. }) => {
+                     if matches!(value.get(nx), Some(nc) if nc == char ) {
+@@ -143,8 +151,13 @@ impl GlobPattern {
+         let mut nx = 0;
+         let mut next_px = 0;
+         let mut next_nx = 0;
++        let mut steps = 0;
+ 
+         while px < self.pattern.len() || nx < value.len() {
++            steps += 1;
++            if steps % STEPS == 0 && !work::charge(STEPS) {
++                return true;
++            }
+             match self.pattern.get_mut(px) {
+                 Some(PatternChar::Char { char, match_pos }) => {
+                     if matches!(value.get(nx), Some(nc) if &nc.0 == char ) {
+diff --git a/crates/sieve-rs/src/runtime/tests/mime.rs b/crates/sieve-rs/src/runtime/tests/mime.rs
+index 7d761ee..ffbcb7f 100644
+--- a/crates/sieve-rs/src/runtime/tests/mime.rs
++++ b/crates/sieve-rs/src/runtime/tests/mime.rs
+@@ -8,7 +8,7 @@ use std::slice::Iter;
+ 
+ use mail_parser::{Message, MessagePart, MimeHeaders, PartType};
+ 
+-use crate::Context;
++use crate::{Context, runtime::work};
+ 
+ #[derive(Debug)]
+ pub(crate) enum ContentTypeFilter {
+@@ -67,6 +67,9 @@ impl<'x> Context<'x> {
+ 
+         loop {
+             while let Some(part_id) = iter.next() {
++                if !work::charge(64 + ct_filter.len() * 16) {
++                    return true;
++                }
+                 if let Some(subpart) = message.parts.get(part_id as usize) {
+                     let process_part = if !ct_filter.is_empty() {
+                         let mut process_part = false;
+@@ -139,6 +142,7 @@ impl<'x> Context<'x> {
+     }
+ 
+     pub(crate) fn find_nested_parts_ids(&self, include_current: bool) -> Vec<u32> {
++        work::charge(self.message.parts.len() * 4);
+         if self.part == 0 {
+             if include_current {
+                 (0u32..self.message.parts.len() as u32).collect()
+diff --git a/crates/sieve-rs/src/runtime/tests/mod.rs b/crates/sieve-rs/src/runtime/tests/mod.rs
+index c3395ae..93c2390 100644
+--- a/crates/sieve-rs/src/runtime/tests/mod.rs
++++ b/crates/sieve-rs/src/runtime/tests/mod.rs
+@@ -9,7 +9,7 @@ use crate::{
+     compiler::grammar::{Capability, test::Test},
+ };
+ 
+-use super::RuntimeError;
++use super::{RuntimeError, work};
+ 
+ pub mod comparator;
+ pub mod glob;
+@@ -35,6 +35,17 @@ pub(crate) enum TestResult {
+     Error(RuntimeError),
+ }
+ 
++/// Adds a value that is not there yet, and returns whether to stop looking
++pub(crate) fn push_unique(values: &mut Vec<String>, value: &str) -> bool {
++    if !work::charge_search(values.len(), value.len()) {
++        return true;
++    }
++    if !value.is_empty() && !values.iter().any(|v| v == value) {
++        values.push(value.to_string());
++    }
++    false
++}
++
+ impl Test {
+     pub(crate) fn exec(&self, ctx: &mut Context) -> TestResult {
+         match &self {
+diff --git a/crates/sieve-rs/src/runtime/tests/test_address.rs b/crates/sieve-rs/src/runtime/tests/test_address.rs
+index 827b07e..ff8e523 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_address.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_address.rs
+@@ -23,7 +23,7 @@ use crate::{
+     },
+ };
+ 
+-use super::TestResult;
++use super::{TestResult, push_unique, test_header::charge_header};
+ 
+ impl TestAddress {
+     pub(crate) fn exec(&self, ctx: &mut Context) -> TestResult {
+@@ -142,10 +142,7 @@ impl TestAddress {
+                     self.mime_anychild,
+                     |header, _, _| {
+                         ctx.find_addresses(header, &self.address_part, |value| {
+-                            if !value.is_empty() && !values.iter().any(|v| v.eq(value)) {
+-                                values.push(value.to_string());
+-                            }
+-                            false
++                            push_unique(&mut values, value)
+                         })
+                     },
+                 );
+@@ -177,6 +174,9 @@ impl Context<'_> {
+         part: &AddressPart,
+         mut visitor_fnc: impl FnMut(&str) -> bool,
+     ) -> bool {
++        if !charge_header(header) {
++            return true;
++        }
+         match &header.value {
+             HeaderValue::Address(Address::List(addr_list)) => {
+                 for addr in addr_list {
+diff --git a/crates/sieve-rs/src/runtime/tests/test_body.rs b/crates/sieve-rs/src/runtime/tests/test_body.rs
+index 79e5d4b..6307811 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_body.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_body.rs
+@@ -15,6 +15,7 @@ use crate::{
+             tests::test_body::{BodyTransform, TestBody},
+         },
+     },
++    runtime::work,
+ };
+ 
+ use super::{TestResult, mime::ContentTypeFilter};
+@@ -186,6 +187,12 @@ impl TestBody {
+                         return false;
+                     }
+                 };
++                let raw_len = (part.raw_end_offset() - part.raw_header_offset()) as usize;
++                let is_converted = !matches!(&part.body, PartType::Text(_))
++                    && matches!(&self.body_transform, BodyTransform::Text);
++                if !work::charge(if is_converted { raw_len } else { raw_len / 4 }) {
++                    return true;
++                }
+                 let mut result = false;
+ 
+                 for (key, pattern) in key_list.iter().zip(self.key_list.iter()) {
+diff --git a/crates/sieve-rs/src/runtime/tests/test_date.rs b/crates/sieve-rs/src/runtime/tests/test_date.rs
+index 6f11899..6cd6298 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_date.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_date.rs
+@@ -19,7 +19,7 @@ use crate::{
+     },
+ };
+ 
+-use super::TestResult;
++use super::{TestResult, push_unique, test_header::charge_header};
+ 
+ impl TestDate {
+     pub(crate) fn exec(&self, ctx: &mut Context) -> TestResult {
+@@ -62,9 +62,7 @@ impl TestDate {
+                     |header, _, _| {
+                         if let Some(dt) = ctx.find_dates(header) {
+                             let value = self.date_part.eval(self.zone.eval(dt.as_ref()).as_ref());
+-                            if !value.is_empty() && !values.iter().any(|v: &String| v.eq(&value)) {
+-                                values.push(value);
+-                            }
++                            return push_unique(&mut values, &value);
+                         }
+ 
+                         false
+@@ -226,6 +224,7 @@ impl TestCurrentDate {
+ impl<'x> Context<'x> {
+     #[allow(unused_assignments)]
+     pub(crate) fn find_dates(&self, header: &'x Header) -> Option<Cow<'x, DateTime>> {
++        charge_header(header);
+         if let HeaderValue::DateTime(dt) = &header.value {
+             if dt.is_valid() {
+                 return Some(Cow::Borrowed(dt));
+diff --git a/crates/sieve-rs/src/runtime/tests/test_duplicate.rs b/crates/sieve-rs/src/runtime/tests/test_duplicate.rs
+index 9697be6..9b11f03 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_duplicate.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_duplicate.rs
+@@ -13,7 +13,7 @@ use crate::{
+     compiler::grammar::tests::test_duplicate::{DupMatch, TestDuplicate},
+ };
+ 
+-use super::TestResult;
++use super::{TestResult, test_header::charge_header};
+ 
+ impl TestDuplicate {
+     pub(crate) fn exec(&self, ctx: &mut Context) -> TestResult {
+@@ -22,6 +22,7 @@ impl TestDuplicate {
+                 let mut value = String::new();
+                 if let Some(header_name) = ctx.parse_header_name(header_name) {
+                     ctx.find_headers(&[header_name], None, true, |header, _, _| {
++                        charge_header(header);
+                         if header.offset_end > 0 {
+                             if let Some(bytes) = ctx
+                                 .message
+diff --git a/crates/sieve-rs/src/runtime/tests/test_envelope.rs b/crates/sieve-rs/src/runtime/tests/test_envelope.rs
+index 57f3324..b3651fe 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_envelope.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_envelope.rs
+@@ -14,7 +14,7 @@ use crate::{
+     },
+ };
+ 
+-use super::TestResult;
++use super::{TestResult, push_unique};
+ 
+ impl TestEnvelope {
+     pub(crate) fn exec(&self, ctx: &mut Context) -> TestResult {
+@@ -106,13 +106,7 @@ impl TestEnvelope {
+             MatchType::List => {
+                 let mut values: Vec<String> = Vec::new();
+ 
+-                ctx.find_envelopes(self, |value| {
+-                    if !value.is_empty() && !values.iter().any(|v| v.eq(value)) {
+-                        values.push(value.to_string());
+-                    }
+-
+-                    false
+-                });
++                ctx.find_envelopes(self, |value| push_unique(&mut values, value));
+ 
+                 if !values.is_empty() {
+                     return TestResult::Event {
+diff --git a/crates/sieve-rs/src/runtime/tests/test_exists.rs b/crates/sieve-rs/src/runtime/tests/test_exists.rs
+index 2213e22..9ea1030 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_exists.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_exists.rs
+@@ -4,7 +4,7 @@
+  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
+  */
+ 
+-use crate::{Context, compiler::grammar::tests::test_exists::TestExists};
++use crate::{Context, compiler::grammar::tests::test_exists::TestExists, runtime::work};
+ 
+ use super::{TestResult, mime::SubpartIterator};
+ 
+@@ -17,6 +17,11 @@ impl TestExists {
+         let mut result = false;
+ 
+         while let Some((_, message_part)) = part_iter.next() {
++            if !work::charge(
++                (16 + message_part.headers.len() * 4).saturating_mul(header_names.len()),
++            ) {
++                break;
++            }
+             for (pos, header_name) in header_names.iter().enumerate() {
+                 if !header_exists[pos]
+                     && message_part.headers.iter().any(|h| &h.name == header_name)
+diff --git a/crates/sieve-rs/src/runtime/tests/test_hasflag.rs b/crates/sieve-rs/src/runtime/tests/test_hasflag.rs
+index 6b60913..8f953dd 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_hasflag.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_hasflag.rs
+@@ -10,6 +10,7 @@ use crate::{
+         Number, VariableType,
+         grammar::{MatchType, tests::test_hasflag::TestHasFlag},
+     },
++    runtime::work,
+ };
+ 
+ use super::TestResult;
+@@ -28,6 +29,7 @@ impl TestHasFlag {
+             for variable in variable_list {
+                 match ctx.get_variable(variable) {
+                     Some(flags) if !flags.is_empty() => {
++                        work::charge(flags.len());
+                         flag_count += flags.to_string().split(' ').count();
+                     }
+                     _ => (),
+diff --git a/crates/sieve-rs/src/runtime/tests/test_header.rs b/crates/sieve-rs/src/runtime/tests/test_header.rs
+index bde2e3f..5084c6f 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_header.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_header.rs
+@@ -12,10 +12,10 @@ use crate::{
+         Number, Value,
+         grammar::{MatchType, actions::action_mime::MimeOpts, tests::test_header::TestHeader},
+     },
+-    runtime::Variable,
++    runtime::{Variable, work},
+ };
+ 
+-use super::{TestResult, mime::SubpartIterator};
++use super::{TestResult, mime::SubpartIterator, push_unique};
+ 
+ impl TestHeader {
+     pub(crate) fn exec(&self, ctx: &mut Context) -> TestResult {
+@@ -127,6 +127,7 @@ impl TestHeader {
+                                 if let HeaderValue::ContentType(ct) = &header.value
+                                     && let Some(attributes) = &ct.attributes
+                                 {
++                                    work::charge(attributes.len().saturating_mul(params.len()));
+                                     for attr in attributes {
+                                         if params
+                                             .iter()
+@@ -160,10 +161,7 @@ impl TestHeader {
+                     self.mime_anychild,
+                     |header, _, _| {
+                         ctx.find_header_values(header, &mime_opts, |value| {
+-                            if !value.is_empty() && !values.iter().any(|v| v.eq(value)) {
+-                                values.push(value.to_string());
+-                            }
+-                            false
++                            push_unique(&mut values, value)
+                         })
+                     },
+                 );
+@@ -225,6 +223,10 @@ impl Context<'_> {
+ 
+         while let Some((part_id, message_part)) = part_iter.next() {
+             'outer: for header_name in header_names {
++                let name_cost = 4 + header_name.len() / 16;
++                if !work::charge(16 + message_part.headers.len() * name_cost) {
++                    return true;
++                }
+                 match index {
+                     None => {
+                         for (pos, header) in message_part
+@@ -282,6 +284,9 @@ impl Context<'_> {
+         mime_opts: &MimeOpts<Variable>,
+         mut visitor_fnc: impl FnMut(&str) -> bool,
+     ) -> bool {
++        if !charge_header(header) {
++            return true;
++        }
+         let mut raw_header = None;
+         let mut header_value_ = None;
+         let header_value = if header.offset_end != 0 {
+@@ -343,6 +348,7 @@ impl Context<'_> {
+             }
+             (MimeOpts::Param(params), HeaderValue::ContentType(ct)) => {
+                 if let Some(attributes) = &ct.attributes {
++                    work::charge(attributes.len().saturating_mul(params.len()));
+                     for param in params {
+                         for attr in attributes {
+                             if param.to_string().eq_ignore_ascii_case(&attr.name)
+@@ -359,3 +365,14 @@ impl Context<'_> {
+         }
+     }
+ }
++
++/// Values are parsed from the raw header each time they are looked at
++pub(crate) fn charge_header(header: &Header) -> bool {
++    work::charge(
++        16 + (header.offset_end - header.offset_start) as usize
++            + match &header.value {
++                HeaderValue::Text(text) => text.len(),
++                _ => 0,
++            },
++    )
++}
+diff --git a/crates/sieve-rs/src/runtime/tests/test_string.rs b/crates/sieve-rs/src/runtime/tests/test_string.rs
+index 098594c..ed6cd05 100644
+--- a/crates/sieve-rs/src/runtime/tests/test_string.rs
++++ b/crates/sieve-rs/src/runtime/tests/test_string.rs
+@@ -10,9 +10,10 @@ use crate::{
+         Number,
+         grammar::{MatchType, tests::test_string::TestString},
+     },
++    runtime::work,
+ };
+ 
+-use super::TestResult;
++use super::{TestResult, push_unique};
+ 
+ impl TestString {
+     pub(crate) fn exec(&self, ctx: &mut Context, empty_is_null: bool) -> TestResult {
+@@ -40,8 +41,8 @@ impl TestString {
+                 let mut values = Vec::with_capacity(self.source.len());
+                 for source in &self.source {
+                     let value = ctx.eval_value(source).to_string().into_owned();
+-                    if !value.is_empty() && !values.iter().any(|v: &String| v.eq(&value)) {
+-                        values.push(value);
++                    if push_unique(&mut values, &value) {
++                        break;
+                     }
+                 }
+                 if !values.is_empty() {
+@@ -60,6 +61,9 @@ impl TestString {
+                 let sources = ctx.eval_values(&self.source);
+ 
+                 for pattern in &self.key_list {
++                    if work::is_exhausted() {
++                        break;
++                    }
+                     let key = ctx.eval_value(pattern);
+                     for source in &sources {
+                         if !empty_is_null || !source.is_empty() {
+diff --git a/crates/sieve-rs/src/runtime/work.rs b/crates/sieve-rs/src/runtime/work.rs
+new file mode 100644
+index 0000000..38b07ef
+--- /dev/null
++++ b/crates/sieve-rs/src/runtime/work.rs
+@@ -0,0 +1,87 @@
++/*
++ * SPDX-License-Identifier: AGPL-3.0-only
++ */
++
++//! The instruction limit does not bound a script on its own, as the cost of one
++//! instruction grows with the message and the patterns it is given. Each script
++//! therefore also has a work budget, spent by whatever loops over them.
++//!
++//! The code that spends it is far from the context, and a script runs on one
++//! thread without yielding, so the budget is lent to that thread meanwhile.
++
++use std::cell::{Cell, RefCell};
++
++/// One unit is about one byte looked at
++pub(crate) const MAX_WORK: usize = 192 << 20;
++
++/// What a copied byte costs, which also bounds the memory a script can fill
++pub(crate) const COPY: usize = 2;
++
++thread_local! {
++    static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
++    static LINEAR_REGEX: Cell<bool> = const { Cell::new(false) };
++    static REFUSED: RefCell<Option<String>> = const { RefCell::new(None) };
++}
++
++/// Spends `units` of the running script.
++///
++/// Once this returns `false` the script stops at its next instruction and
++/// nothing computed until then is used, so the caller gives up at once. A test
++/// does so by reporting a match, as that also ends the loops around it.
++pub fn charge(units: usize) -> bool {
++    LEFT.with(|left| {
++        let rest = left.get().saturating_sub(units);
++        left.set(rest);
++        rest > 0
++    })
++}
++
++/// Looking for a value of `len` bytes among `items` others
++pub(crate) fn charge_search(items: usize, len: usize) -> bool {
++    charge(16 + len + items.saturating_mul(1 + len / 16))
++}
++
++pub(crate) fn is_exhausted() -> bool {
++    LEFT.with(|left| left.get() == 0)
++}
++
++pub(crate) fn is_linear_regex() -> bool {
++    LINEAR_REGEX.with(|linear| linear.get())
++}
++
++/// Stops the script for asking what it is not allowed to
++pub(crate) fn refuse(reason: String) {
++    LEFT.with(|left| left.set(0));
++    REFUSED.with(|refused| *refused.borrow_mut() = Some(reason));
++}
++
++pub(crate) fn take_refused() -> Option<String> {
++    REFUSED.with(|refused| refused.borrow_mut().take())
++}
++
++/// The budget of one script, on loan to this thread
++pub(crate) struct Budget {
++    outer_left: usize,
++    outer_linear_regex: bool,
++}
++
++impl Budget {
++    pub(crate) fn lend(left: usize, linear_regex: bool) -> Self {
++        Budget {
++            outer_left: LEFT.with(|cell| cell.replace(left)),
++            outer_linear_regex: LINEAR_REGEX.with(|cell| cell.replace(linear_regex)),
++        }
++    }
++
++    pub(crate) fn left(&self) -> usize {
++        LEFT.with(|left| left.get())
++    }
++}
++
++impl Drop for Budget {
++    fn drop(&mut self) {
++        LEFT.with(|cell| cell.set(self.outer_left));
++        LINEAR_REGEX.with(|cell| cell.set(self.outer_linear_regex));
++        take_refused();
++    }
++}
+-- 
+2.52.0
+
