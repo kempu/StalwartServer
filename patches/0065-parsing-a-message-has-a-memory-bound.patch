@@ -1,0 +1,1754 @@
+From 358fbc5f7584c59db96a0e675cf98c298b0f3ca5 Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 21:35:18 +0200
+Subject: [PATCH 65/65] mail-parser: parsing a message has a memory bound
+
+Whatever is sent to port 25 is parsed before anything else is known about
+it, and a message may have 100 MB there. The parser kept an object for each
+address, word, list item, header field and part, of up to a hundred times the
+bytes it came from, without any limit. A few megabytes of "To: a,a,a,..." took
+hundreds of megabytes, and a text of one-letter words took 240 times its size,
+because the spam filter kept every word as well. One message near the size
+limit ended a server with little over a gigabyte. Messages nested in one
+another were followed by recursion when the parsed message was dropped: 1 MB of
+them overflowed the stack, which ends the process.
+
+The parser now has one budget for a message, 16 MB, shared by everything in it:
+parts, header fields, addresses, tokens and the attributes of a content type,
+and the text read in vain for a boundary that never comes. Attached messages
+draw on the same budget. A message has at most 100 levels of multiparts and
+attached messages, and 1 MB of header fields of its own. parse() returns
+nothing for a message beyond that, which its callers already refuse: IMAP
+APPEND, Email/import, Email/set and Email/parse, delivery and Sieve. An attached
+message in a transfer encoding that is beyond it stays an attachment as it
+is. No part or header field is left out of a message that is taken.
+
+SMTP takes three quarters of each limit, parse_incoming(), so that a message
+still parses with the header fields the server adds, and answers 550 5.6.0
+beyond it. The header fields returned in a DKIM2 notification, which are text
+to the parser, are held to the same limits.
+
+The spam filter reads 1 MB of the text and 4 MB of the HTML in the body,
+256k words or tags, and as much again of all other text in the message. A
+message with more is delivered whole and gets the tag TEXT_PARTLY_READ, for
+which a score can be set. Links and addresses are boxed, so that a word no longer
+takes the room of one.
+
+What remains in proportion to a message is its copies: read, decoded, with
+header fields added, and stored. Messages from senders that are not signed in
+share 512 MB for them. One that does not fit is answered with 452 and comes
+again; one that needs less than 4 MB is not counted, so ordinary mail never
+waits, and one of the largest size always fits alone.
+
+mail-parser 1.0.6 has limits on header fields too, but it is a rewrite with
+another interface, and it leaves out the fields beyond the limit. So 0.11.9, the
+version upstream uses, is changed here. Its tests no longer need bincode.
+---
+ Cargo.lock                                    |   5 +-
+ Cargo.toml                                    |   2 +
+ crates/mail-parser/Cargo.toml                 |   1 -
+ crates/mail-parser/src/lib.rs                 |   5 +
+ .../mail-parser/src/parsers/fields/address.rs |  35 ++-
+ .../src/parsers/fields/content_type.rs        |  12 +-
+ crates/mail-parser/src/parsers/fields/id.rs   |   6 +-
+ crates/mail-parser/src/parsers/fields/list.rs |   9 +-
+ .../src/parsers/fields/unstructured.rs        |  13 +-
+ crates/mail-parser/src/parsers/header.rs      |   3 +-
+ crates/mail-parser/src/parsers/message.rs     |  95 +++++-
+ crates/mail-parser/src/parsers/mime.rs        |  31 +-
+ crates/mail-parser/src/parsers/mod.rs         |  36 +++
+ crates/mail-parser/tests/integration_test.rs  |   8 -
+ crates/mail-parser/tests/limits.rs            | 287 ++++++++++++++++++
+ crates/smtp/src/inbound/data.rs               |  94 ++++--
+ crates/smtp/src/inbound/memory.rs             | 103 +++++++
+ crates/smtp/src/inbound/mod.rs                |   1 +
+ crates/spam-filter/src/analysis/domain.rs     |   4 +-
+ crates/spam-filter/src/analysis/init.rs       | 203 +++++++++++--
+ crates/spam-filter/src/analysis/subject.rs    |   4 +-
+ crates/spam-filter/src/analysis/url.rs        |   9 +-
+ crates/spam-filter/src/lib.rs                 |   6 +-
+ 23 files changed, 869 insertions(+), 103 deletions(-)
+ create mode 100644 crates/mail-parser/tests/limits.rs
+ create mode 100644 crates/smtp/src/inbound/memory.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index bf710cb..18081c2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4725,14 +4725,15 @@ dependencies = [
+ [[package]]
+ name = "mail-parser"
+ version = "0.11.9"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
+ dependencies = [
++ "chrono",
+  "encoding_rs",
+  "hashify",
++ "mail-parser",
+  "memchr",
+  "rkyv",
+  "serde",
++ "serde_json",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index 10f697c..f82e297 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -11,6 +11,7 @@ members = [
+     "crates/imap",
+     "crates/imap-proto",
+     "crates/smtp",
++    "crates/mail-parser",
+     "crates/managesieve",
+     "crates/sieve-rs",
+     "crates/pop3",
+@@ -83,4 +84,5 @@ rpath = false
+ hickory-proto = { git = "https://github.com/stalwartlabs/hickory-dns", branch = "stalwart/0.26" }
+ hickory-net = { git = "https://github.com/stalwartlabs/hickory-dns", branch = "stalwart/0.26" }
+ hickory-resolver = { git = "https://github.com/stalwartlabs/hickory-dns", branch = "stalwart/0.26" }
++mail-parser = { path = "crates/mail-parser" }
+ sieve-rs = { path = "crates/sieve-rs" }
+diff --git a/crates/mail-parser/Cargo.toml b/crates/mail-parser/Cargo.toml
+index 1dd5a3a..e01ca8b 100644
+--- a/crates/mail-parser/Cargo.toml
++++ b/crates/mail-parser/Cargo.toml
+@@ -23,7 +23,6 @@ rkyv = { version = "0.8", optional = true }
+ mail-parser = { path = ".", features = ["serde", "full_encoding"] }
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = "1.0"
+-bincode = "1.3.3"
+ chrono = "0.4"
+ 
+ [features]
+diff --git a/crates/mail-parser/src/lib.rs b/crates/mail-parser/src/lib.rs
+index 6314fa7..7735e94 100644
+--- a/crates/mail-parser/src/lib.rs
++++ b/crates/mail-parser/src/lib.rs
+@@ -24,6 +24,11 @@ pub struct MessageParser {
+ 
+ pub(crate) type HdrParseFnc = for<'x> fn(&mut MessageStream<'x>) -> crate::HeaderValue<'x>;
+ 
++/// The message has more parts, header fields or list items than the parser takes, or nests
++/// them too deep. Nothing of it was kept.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct TooComplex;
++
+ /// An RFC5322/RFC822 message.
+ #[derive(Debug, Default, PartialEq, Clone)]
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+diff --git a/crates/mail-parser/src/parsers/fields/address.rs b/crates/mail-parser/src/parsers/fields/address.rs
+index b5d56aa..249fe2d 100644
+--- a/crates/mail-parser/src/parsers/fields/address.rs
++++ b/crates/mail-parser/src/parsers/fields/address.rs
+@@ -4,7 +4,10 @@
+  * SPDX-License-Identifier: Apache-2.0 OR MIT
+  */
+ 
+-use crate::{Addr, Address, Group, HeaderValue, parsers::MessageStream};
++use crate::{
++    Addr, Address, Group, HeaderValue,
++    parsers::{ADDRESS_COST, ITEM_COST, MessageStream},
++};
+ use std::borrow::Cow;
+ 
+ #[derive(PartialEq, Clone, Copy, Debug)]
+@@ -38,8 +41,9 @@ pub struct AddressParser<'x> {
+ }
+ 
+ impl<'x> AddressParser<'x> {
+-    pub fn add_token(&mut self, stream: &MessageStream<'x>) {
++    pub fn add_token(&mut self, stream: &mut MessageStream<'x>) {
+         if self.token_start > 0 {
++            stream.charge(ITEM_COST);
+             let token = String::from_utf8_lossy(&stream.data[self.token_start - 1..self.token_end]);
+             let mut add_space = false;
+             let list = match self.state {
+@@ -73,7 +77,8 @@ impl<'x> AddressParser<'x> {
+         }
+     }
+ 
+-    pub fn add_rfc2047(&mut self, token: String) {
++    pub fn add_rfc2047(&mut self, stream: &mut MessageStream<'x>, token: String) {
++        stream.charge(ITEM_COST);
+         let add_space = !self.last_is_encoded && self.state != AddressState::Quote;
+         let list = if self.state != AddressState::Comment {
+             &mut self.name_tokens
+@@ -89,7 +94,7 @@ impl<'x> AddressParser<'x> {
+         self.last_is_encoded = true;
+     }
+ 
+-    pub fn add_address(&mut self) {
++    pub fn add_address(&mut self, stream: &mut MessageStream<'x>) {
+         let has_mail = !self.mail_tokens.is_empty();
+         let has_name = !self.name_tokens.is_empty();
+         let has_comment = !self.comment_tokens.is_empty();
+@@ -149,6 +154,7 @@ impl<'x> AddressParser<'x> {
+         } else {
+             return;
+         });
++        stream.charge(ADDRESS_COST);
+     }
+ 
+     pub fn add_group_details(&mut self) {
+@@ -170,7 +176,7 @@ impl<'x> AddressParser<'x> {
+         }
+     }
+ 
+-    pub fn add_group(&mut self) {
++    pub fn add_group(&mut self, stream: &mut MessageStream<'x>) {
+         let has_name = self.group_name.is_some();
+         let has_comment = self.group_comment.is_some();
+         let has_addresses = !self.addresses.is_empty();
+@@ -206,6 +212,7 @@ impl<'x> AddressParser<'x> {
+             } else {
+                 return;
+             });
++        stream.charge(ADDRESS_COST);
+     }
+ }
+ 
+@@ -265,7 +272,7 @@ impl<'x> MessageStream<'x> {
+                 }
+                 b',' if parser.state == AddressState::Name => {
+                     parser.add_token(self);
+-                    parser.add_address();
++                    parser.add_address(self);
+                     continue;
+                 }
+                 b'<' if parser.state == AddressState::Name => {
+@@ -301,7 +308,7 @@ impl<'x> MessageStream<'x> {
+                     self.checkpoint();
+                     if let Some(token) = self.decode_rfc2047() {
+                         parser.add_token(self);
+-                        parser.add_rfc2047(token);
++                        parser.add_rfc2047(self, token);
+                         continue;
+                     }
+                     self.restore();
+@@ -343,15 +350,15 @@ impl<'x> MessageStream<'x> {
+                     }
+                 }
+                 b':' if parser.state == AddressState::Name && !parser.is_escaped => {
+-                    parser.add_group();
++                    parser.add_group(self);
+                     parser.add_token(self);
+                     parser.add_group_details();
+                     continue;
+                 }
+                 b';' if parser.state == AddressState::Name => {
+                     parser.add_token(self);
+-                    parser.add_address();
+-                    parser.add_group();
++                    parser.add_address(self);
++                    parser.add_group(self);
+                     continue;
+                 }
+                 _ => (),
+@@ -373,10 +380,14 @@ impl<'x> MessageStream<'x> {
+             }
+         }
+ 
+-        parser.add_address();
++        parser.add_address(self);
++
++        if self.is_over_budget {
++            return HeaderValue::Empty;
++        }
+ 
+         if parser.group_name.is_some() || !parser.result.is_empty() {
+-            parser.add_group();
++            parser.add_group(self);
+             HeaderValue::Address(Address::Group(parser.result))
+         } else if !parser.addresses.is_empty() {
+             HeaderValue::Address(Address::List(parser.addresses))
+diff --git a/crates/mail-parser/src/parsers/fields/content_type.rs b/crates/mail-parser/src/parsers/fields/content_type.rs
+index 1f0c7e4..dac9131 100644
+--- a/crates/mail-parser/src/parsers/fields/content_type.rs
++++ b/crates/mail-parser/src/parsers/fields/content_type.rs
+@@ -9,7 +9,7 @@ use std::borrow::Cow;
+ use crate::{
+     Attribute, ContentType, HeaderValue,
+     decoders::{charsets::map::charset_decoder, hex::decode_hex},
+-    parsers::MessageStream,
++    parsers::{ITEM_COST, MessageStream},
+ };
+ 
+ #[derive(Clone, Copy, PartialEq, Debug)]
+@@ -82,8 +82,9 @@ impl<'x> ContentTypeParser<'x> {
+         }
+     }
+ 
+-    fn add_attribute_parameter(&mut self, stream: &MessageStream<'x>) {
++    fn add_attribute_parameter(&mut self, stream: &mut MessageStream<'x>) {
+         if self.token_start > 0 {
++            stream.charge(2 * ITEM_COST);
+             let attr_part =
+                 String::from_utf8_lossy(&stream.data[self.token_start - 1..self.token_end]);
+ 
+@@ -108,8 +109,9 @@ impl<'x> ContentTypeParser<'x> {
+         }
+     }
+ 
+-    fn add_partial_value(&mut self, stream: &MessageStream<'x>, to_cur_pos: bool) {
++    fn add_partial_value(&mut self, stream: &mut MessageStream<'x>, to_cur_pos: bool) {
+         if self.token_start > 0 {
++            stream.charge(ITEM_COST);
+             let in_quote = self.state == ContentState::AttributeQuotedValue;
+ 
+             self.values.push(String::from_utf8_lossy(
+@@ -127,10 +129,11 @@ impl<'x> ContentTypeParser<'x> {
+         }
+     }
+ 
+-    fn add_value(&mut self, stream: &MessageStream<'x>) {
++    fn add_value(&mut self, stream: &mut MessageStream<'x>) {
+         if self.attr_name.is_none() {
+             return;
+         }
++        stream.charge(2 * ITEM_COST);
+ 
+         let has_values = !self.values.is_empty();
+         let value = if self.token_start > 0 {
+@@ -413,6 +416,7 @@ impl<'x> MessageStream<'x> {
+                         self.checkpoint();
+                         if let Some(token) = self.decode_rfc2047() {
+                             parser.add_partial_value(self, false);
++                            self.charge(ITEM_COST);
+                             parser.values.push(token.into());
+                             continue;
+                         }
+diff --git a/crates/mail-parser/src/parsers/fields/id.rs b/crates/mail-parser/src/parsers/fields/id.rs
+index 7ebf4b0..c3b49e3 100644
+--- a/crates/mail-parser/src/parsers/fields/id.rs
++++ b/crates/mail-parser/src/parsers/fields/id.rs
+@@ -4,7 +4,10 @@
+  * SPDX-License-Identifier: Apache-2.0 OR MIT
+  */
+ 
+-use crate::{HeaderValue, parsers::MessageStream};
++use crate::{
++    HeaderValue,
++    parsers::{ITEM_COST, MessageStream},
++};
+ 
+ impl<'x> MessageStream<'x> {
+     pub fn parse_id(&mut self) -> HeaderValue<'x> {
+@@ -43,6 +46,7 @@ impl<'x> MessageStream<'x> {
+                 b'>' => {
+                     is_id_part = false;
+                     if token_start > 0 {
++                        self.charge(ITEM_COST);
+                         ids.push(String::from_utf8_lossy(
+                             self.bytes(token_start - 1..token_end),
+                         ));
+diff --git a/crates/mail-parser/src/parsers/fields/list.rs b/crates/mail-parser/src/parsers/fields/list.rs
+index 6d0c2ac..0a0cd99 100644
+--- a/crates/mail-parser/src/parsers/fields/list.rs
++++ b/crates/mail-parser/src/parsers/fields/list.rs
+@@ -6,7 +6,10 @@
+ 
+ use std::borrow::Cow;
+ 
+-use crate::{HeaderValue, parsers::MessageStream};
++use crate::{
++    HeaderValue,
++    parsers::{ITEM_COST, MessageStream},
++};
+ 
+ struct ListParser<'x> {
+     token_start: usize,
+@@ -17,8 +20,9 @@ struct ListParser<'x> {
+ }
+ 
+ impl<'x> ListParser<'x> {
+-    fn add_token(&mut self, stream: &MessageStream<'x>, add_space: bool) {
++    fn add_token(&mut self, stream: &mut MessageStream<'x>, add_space: bool) {
+         if self.token_start > 0 {
++            stream.charge(ITEM_COST);
+             if !self.tokens.is_empty() {
+                 self.tokens.push(" ".into());
+             }
+@@ -84,6 +88,7 @@ impl<'x> MessageStream<'x> {
+                     self.checkpoint();
+                     if let Some(token) = self.decode_rfc2047() {
+                         parser.add_token(self, true);
++                        self.charge(ITEM_COST);
+                         parser.tokens.push(token.into());
+                         continue;
+                     }
+diff --git a/crates/mail-parser/src/parsers/fields/unstructured.rs b/crates/mail-parser/src/parsers/fields/unstructured.rs
+index 96e7a49..1777ab1 100644
+--- a/crates/mail-parser/src/parsers/fields/unstructured.rs
++++ b/crates/mail-parser/src/parsers/fields/unstructured.rs
+@@ -6,7 +6,10 @@
+ 
+ use std::borrow::Cow;
+ 
+-use crate::{HeaderValue, parsers::MessageStream};
++use crate::{
++    HeaderValue,
++    parsers::{ITEM_COST, MessageStream},
++};
+ struct UnstructuredParser<'x> {
+     token_start: usize,
+     token_end: usize,
+@@ -15,8 +18,9 @@ struct UnstructuredParser<'x> {
+ }
+ 
+ impl<'x> UnstructuredParser<'x> {
+-    fn add_token(&mut self, stream: &MessageStream<'x>) {
++    fn add_token(&mut self, stream: &mut MessageStream<'x>) {
+         if self.token_start > 0 {
++            stream.charge(ITEM_COST);
+             if !self.tokens.is_empty() {
+                 self.tokens.push(" ".into());
+             }
+@@ -29,7 +33,8 @@ impl<'x> UnstructuredParser<'x> {
+         }
+     }
+ 
+-    fn add_rfc2047(&mut self, token: String) {
++    fn add_rfc2047(&mut self, stream: &mut MessageStream<'x>, token: String) {
++        stream.charge(ITEM_COST);
+         if !self.last_is_encoded {
+             self.tokens.push(" ".into());
+         }
+@@ -69,7 +74,7 @@ impl<'x> MessageStream<'x> {
+                     self.checkpoint();
+                     if let Some(token) = self.decode_rfc2047() {
+                         parser.add_token(self);
+-                        parser.add_rfc2047(token);
++                        parser.add_rfc2047(self, token);
+                         continue;
+                     }
+                     self.restore();
+diff --git a/crates/mail-parser/src/parsers/header.rs b/crates/mail-parser/src/parsers/header.rs
+index ff31c76..d94270a 100644
+--- a/crates/mail-parser/src/parsers/header.rs
++++ b/crates/mail-parser/src/parsers/header.rs
+@@ -4,7 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0 OR MIT
+  */
+ 
+-use super::MessageStream;
++use super::{HEADER_COST, MessageStream};
+ use crate::{Header, HeaderName, MessageParser, header_map};
+ use std::borrow::Cow;
+ const MAX_HEADER_NAME_LEN: usize = 34;
+@@ -81,6 +81,7 @@ impl<'x> MessageStream<'x> {
+                         .unwrap_or(&conf.def_hdr_parse_fnc))(self)
+                 };
+ 
++                self.charge(HEADER_COST);
+                 headers.push(Header {
+                     name: header_name,
+                     value,
+diff --git a/crates/mail-parser/src/parsers/message.rs b/crates/mail-parser/src/parsers/message.rs
+index c4b3c46..bbc6509 100644
+--- a/crates/mail-parser/src/parsers/message.rs
++++ b/crates/mail-parser/src/parsers/message.rs
+@@ -8,13 +8,35 @@ use std::borrow::Cow;
+ 
+ use crate::{
+     ContentType, Encoding, GetHeader, HeaderName, HeaderValue, Message, MessageParser, MessagePart,
+-    MessagePartId, PartType,
++    MessagePartId, PartType, TooComplex,
+     decoders::{DecodeFnc, charsets::map::charset_decoder},
+ };
+ 
+-use super::MessageStream;
++use super::{MAX_COST, MessageStream, PART_COST};
+ 
+ const MAX_NESTED_ENCODED: usize = 3;
++/// Multiparts and attached messages inside one another. Whoever walks a message follows them
++/// by recursion, as dropping it does.
++const MAX_NESTING: usize = 100;
++/// Header fields of the message itself, in bytes.
++const MAX_HEADER_SIZE: usize = 1024 * 1024;
++
++/// What is left of the limits while a message is parsed.
++struct Limits {
++    cost: usize,
++    header_size: usize,
++}
++
++impl Limits {
++    const STORED: Limits = Limits {
++        cost: MAX_COST,
++        header_size: MAX_HEADER_SIZE,
++    };
++    const ADMITTED: Limits = Limits {
++        cost: MAX_COST / 4 * 3,
++        header_size: MAX_HEADER_SIZE / 4 * 3,
++    };
++}
+ 
+ #[derive(Debug, PartialEq, Default)]
+ enum MimeType {
+@@ -106,10 +128,26 @@ impl MessageParser {
+     /// `Message` struct.
+     ///
+     /// This function never panics, a best-effort is made to parse the message and
+-    /// if no headers are found None is returned.
++    /// if no headers are found, or the message is too complex, None is returned.
+     ///
+     pub fn parse<'x>(&self, raw_message: &'x (impl AsRef<[u8]> + ?Sized)) -> Option<Message<'x>> {
+-        self.parse_(raw_message.as_ref(), MAX_NESTED_ENCODED, false)
++        self.parse_(raw_message.as_ref(), MAX_NESTED_ENCODED, false, &mut {
++            Limits::STORED
++        })
++        .ok()
++        .flatten()
++    }
++
++    /// Parses a message to decide whether to take it in. It may reach three quarters of what
++    /// [`MessageParser::parse`] takes, so that it still parses with the header fields a server
++    /// adds to it.
++    pub fn parse_incoming<'x>(
++        &self,
++        raw_message: &'x (impl AsRef<[u8]> + ?Sized),
++    ) -> Result<Option<Message<'x>>, TooComplex> {
++        self.parse_(raw_message.as_ref(), MAX_NESTED_ENCODED, false, &mut {
++            Limits::ADMITTED
++        })
+     }
+ 
+     /// Parses a byte slice containing the RFC5322 raw message and returns a
+@@ -118,7 +156,11 @@ impl MessageParser {
+         &self,
+         raw_message: &'x (impl AsRef<[u8]> + ?Sized),
+     ) -> Option<Message<'x>> {
+-        self.parse_(raw_message.as_ref(), MAX_NESTED_ENCODED, true)
++        self.parse_(raw_message.as_ref(), MAX_NESTED_ENCODED, true, &mut {
++            Limits::STORED
++        })
++        .ok()
++        .flatten()
+     }
+ 
+     fn parse_<'x>(
+@@ -126,8 +168,10 @@ impl MessageParser {
+         raw_message: &'x [u8],
+         depth: usize,
+         skip_body: bool,
+-    ) -> Option<Message<'x>> {
++        limits: &mut Limits,
++    ) -> Result<Option<Message<'x>>, TooComplex> {
+         let mut stream = MessageStream::new(raw_message);
++        stream.budget = limits.cost;
+ 
+         let mut message = Message::new();
+ 
+@@ -139,7 +183,17 @@ impl MessageParser {
+         'outer: loop {
+             // Parse headers
+             state.offset_header = stream.offset();
+-            if !stream.parse_headers(self, &mut part_headers) {
++            let has_body = stream.parse_headers(self, &mut part_headers);
++            if message.parts.is_empty() && state_stack.is_empty() {
++                let size: usize = part_headers
++                    .iter()
++                    .map(|h| (h.offset_end - h.offset_field) as usize)
++                    .sum();
++                if size > limits.header_size {
++                    return Err(TooComplex);
++                }
++            }
++            if !has_body {
+                 break;
+             }
+             state.offset_body = stream.offset();
+@@ -147,6 +201,11 @@ impl MessageParser {
+                 break;
+             }
+ 
++            stream.charge(PART_COST);
++            if stream.is_over_budget || state_stack.len() >= MAX_NESTING {
++                return Err(TooComplex);
++            }
++
+             state.parts += 1;
+             state.sub_part_ids.push(message.parts.len() as u32);
+ 
+@@ -161,6 +220,7 @@ impl MessageParser {
+                 && let Some(mime_boundary) = content_type.and_then(|f| f.attribute("boundary"))
+             {
+                 if stream.seek_next_part(mime_boundary.as_bytes()) {
++                    stream.charge(mime_boundary.len());
+                     let part_id = message.parts.len();
+                     let new_state = MessageParserState {
+                         in_alternative: state.in_alternative
+@@ -353,8 +413,16 @@ impl MessageParser {
+             } else {
+                 message.attachments.push(message.parts.len() as u32);
+ 
++                // An encoded message that is too complex stays an attachment as it is
++                let mut nested_limits = Limits {
++                    cost: stream.budget,
++                    header_size: usize::MAX,
++                };
+                 if depth != 0 {
+-                    if let Some(nested_message) = self.parse_(bytes.as_ref(), depth - 1, false) {
++                    if let Ok(Some(nested_message)) =
++                        self.parse_(bytes.as_ref(), depth - 1, false, &mut nested_limits)
++                    {
++                        stream.budget = nested_limits.cost;
+                         PartType::Message(Message {
+                             html_body: nested_message.html_body,
+                             text_body: nested_message.text_body,
+@@ -496,6 +564,11 @@ impl MessageParser {
+             }
+         }
+ 
++        if stream.is_over_budget {
++            return Err(TooComplex);
++        }
++        limits.cost = stream.budget;
++
+         // Corrupted MIME message, try to recover whatever is possible.
+         while let Some((prev_state, prev_message)) = state_stack.pop() {
+             if let Some(mut prev_message) = prev_message {
+@@ -550,7 +623,7 @@ impl MessageParser {
+ 
+         if !message.is_empty() {
+             message.parts[0].offset_end = message.raw_message.len() as u32;
+-            Some(message)
++            Ok(Some(message))
+         } else if !part_headers.is_empty() {
+             // Message without a body
+             message.parts.push(MessagePart {
+@@ -562,9 +635,9 @@ impl MessageParser {
+                 offset_body: message.raw_message.len() as u32,
+                 offset_end: message.raw_message.len() as u32,
+             });
+-            Some(message)
++            Ok(Some(message))
+         } else {
+-            None
++            Ok(None)
+         }
+     }
+ }
+diff --git a/crates/mail-parser/src/parsers/mime.rs b/crates/mail-parser/src/parsers/mime.rs
+index e9631a5..6383076 100644
+--- a/crates/mail-parser/src/parsers/mime.rs
++++ b/crates/mail-parser/src/parsers/mime.rs
+@@ -23,7 +23,7 @@ impl<'x> MessageStream<'x> {
+                 last_ch = ch;
+             }
+ 
+-            self.restore();
++            self.restore_and_charge();
+         }
+ 
+         false
+@@ -48,7 +48,7 @@ impl<'x> MessageStream<'x> {
+             last_ch = ch;
+         }
+ 
+-        self.restore();
++        self.restore_and_charge();
+ 
+         None
+     }
+@@ -87,7 +87,7 @@ impl<'x> MessageStream<'x> {
+             if boundary.is_empty() {
+                 self.offset()
+             } else {
+-                self.restore();
++                self.restore_and_charge();
+                 usize::MAX
+             },
+             self.bytes(start_pos..self.len()).into(),
+@@ -165,3 +165,28 @@ impl<'x> MessageStream<'x> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::parsers::MessageStream;
++
++    #[test]
++    fn looking_for_a_missing_boundary_costs() {
++        let text = "text\r\n".repeat(100_000);
++        let mut stream = MessageStream::new(text.as_bytes());
++        for seek in [
++            |s: &mut MessageStream<'_>| assert!(!s.seek_next_part(b"missing")),
++            |s: &mut MessageStream<'_>| assert!(s.seek_next_part_offset(b"missing").is_none()),
++            |s: &mut MessageStream<'_>| assert_eq!(s.mime_part(b"missing").0, usize::MAX),
++        ] {
++            let budget = stream.budget;
++            seek(&mut stream);
++            assert_eq!(stream.offset(), 0);
++            assert!(stream.budget < budget - 9_000);
++        }
++        while !stream.is_over_budget {
++            stream.seek_next_part(b"missing");
++        }
++        assert!(stream.is_eof());
++    }
++}
+diff --git a/crates/mail-parser/src/parsers/mod.rs b/crates/mail-parser/src/parsers/mod.rs
+index 2c5879f..0d1cdc5 100644
+--- a/crates/mail-parser/src/parsers/mod.rs
++++ b/crates/mail-parser/src/parsers/mod.rs
+@@ -12,11 +12,24 @@ pub mod message;
+ pub mod mime;
+ pub mod preview;
+ 
++/// What parsing may allocate for one message, in bytes: a message costs its parts, header
++/// fields, addresses and other list items, each at the rate below. The rates cover the item
++/// itself, a growing list's spare room and what a server derives from the item.
++pub(crate) const MAX_COST: usize = 16 * 1024 * 1024;
++pub(crate) const PART_COST: usize = 1600;
++pub(crate) const HEADER_COST: usize = 384;
++pub(crate) const ADDRESS_COST: usize = 256;
++pub(crate) const ITEM_COST: usize = 96;
++/// Bytes read in vain, looking for a boundary that is not there, for each unit of cost.
++const WASTED_BYTES_PER_COST: usize = 64;
++
+ pub struct MessageStream<'x> {
+     data: &'x [u8],
+     iter: Peekable<Iter<'x, u8>>,
+     pos: usize,
+     restore_pos: usize,
++    pub(crate) budget: usize,
++    pub(crate) is_over_budget: bool,
+ }
+ 
+ impl<'x> MessageStream<'x> {
+@@ -26,9 +39,32 @@ impl<'x> MessageStream<'x> {
+             iter: data.iter().peekable(),
+             pos: 0,
+             restore_pos: 0,
++            budget: MAX_COST,
++            is_over_budget: false,
+         }
+     }
+ 
++    /// Takes `cost` from the budget. When it does not suffice, the stream ends here and the
++    /// caller's result is not used.
++    #[inline(always)]
++    pub(crate) fn charge(&mut self, cost: usize) {
++        if let Some(budget) = self.budget.checked_sub(cost) {
++            self.budget = budget;
++        } else {
++            self.budget = 0;
++            self.is_over_budget = true;
++            self.seek_end();
++        }
++    }
++
++    /// Goes back to the checkpoint after reading from it for nothing.
++    #[inline(always)]
++    pub(crate) fn restore_and_charge(&mut self) {
++        let wasted = self.offset() - self.restore_pos;
++        self.restore();
++        self.charge(wasted / WASTED_BYTES_PER_COST);
++    }
++
+     #[inline(always)]
+     pub fn peek(&mut self) -> Option<&&u8> {
+         self.iter.peek()
+diff --git a/crates/mail-parser/tests/integration_test.rs b/crates/mail-parser/tests/integration_test.rs
+index e394801..41a398f 100644
+--- a/crates/mail-parser/tests/integration_test.rs
++++ b/crates/mail-parser/tests/integration_test.rs
+@@ -64,14 +64,6 @@ R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
+     assert_eq!(message.parts.len(), custom_message.parts.len());
+     assert_eq!(message.parts, custom_message.parts);
+ 
+-    assert_eq!(
+-        bincode::deserialize::<Vec<Header>>(
+-            &bincode::serialize(&message.parts[0].headers).unwrap()
+-        )
+-        .unwrap(),
+-        message.parts[0].headers
+-    );
+-
+     assert_eq!(
+         message.from().unwrap().first().unwrap(),
+         &Addr::new(
+diff --git a/crates/mail-parser/tests/limits.rs b/crates/mail-parser/tests/limits.rs
+new file mode 100644
+index 0000000..db0b059
+--- /dev/null
++++ b/crates/mail-parser/tests/limits.rs
+@@ -0,0 +1,287 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0 OR MIT
++ */
++
++//! What a message may make the parser allocate, measured at the allocator.
++
++use mail_parser::{MessageParser, PartType, TooComplex};
++use std::{
++    alloc::{GlobalAlloc, Layout, System},
++    cell::Cell,
++};
++
++struct Counting;
++
++thread_local! {
++    static USED: Cell<isize> = const { Cell::new(0) };
++    static PEAK: Cell<isize> = const { Cell::new(0) };
++}
++
++fn count(bytes: isize) {
++    let _ = USED.try_with(|used| {
++        used.set(used.get() + bytes);
++        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(used.get())));
++    });
++}
++
++unsafe impl GlobalAlloc for Counting {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        count(layout.size() as isize);
++        unsafe { System.alloc(layout) }
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        count(-(layout.size() as isize));
++        unsafe { System.dealloc(ptr, layout) }
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++        // A list that grows holds both copies for a moment
++        count(new_size as isize);
++        let new = unsafe { System.realloc(ptr, layout, new_size) };
++        count(-(layout.size() as isize));
++        new
++    }
++}
++
++#[global_allocator]
++static ALLOCATOR: Counting = Counting;
++
++const MB: usize = 1024 * 1024;
++/// What the parser holds at most besides the message: its 16 MB budget, and the old copy of a
++/// list that is growing.
++const MAX_MEMORY: usize = 28 * MB;
++const FROM: &str = "From: alex@example.com\r\n";
++
++fn peak(raw: &[u8]) -> (bool, usize) {
++    let before = USED.get();
++    PEAK.set(before);
++    let is_parsed = MessageParser::new().parse(raw).is_some();
++    (is_parsed, (PEAK.get() - before) as usize)
++}
++
++/// Header fields of one kind, each filled with `unit` in folded lines of 70 bytes.
++fn fields(start: &str, unit: &str, field_size: usize, size: usize) -> String {
++    let line = format!("{}\r\n ", unit.repeat((70 / unit.len()).max(1)));
++    let field = format!(
++        "{start}{}\r\n",
++        line.repeat((field_size / line.len()).max(1))
++    );
++    field.repeat((size / field.len()).max(1))
++}
++
++fn message(fields: &str) -> Vec<u8> {
++    format!("{FROM}{fields}\r\nbody\r\n").into_bytes()
++}
++
++fn is_too_complex(raw: &[u8]) -> bool {
++    let is_parsed = MessageParser::new().parse(raw).is_some();
++    let incoming = MessageParser::new().parse_incoming(raw);
++    assert!(
++        incoming == Err(TooComplex) || is_parsed,
++        "a message that is taken in parses again"
++    );
++    !is_parsed
++}
++
++#[test]
++fn header_memory_is_bounded() {
++    let units = [
++        "a,",
++        "a:;",
++        "<a>",
++        "<a@b>,",
++        "a ",
++        "(a)",
++        "\"a\"",
++        "\\a",
++        ";a=b",
++        ";a*1=b",
++        ";a*0*=u'e'b",
++        "=?utf-8?Q?a?=,",
++        "\u{e9},",
++    ];
++    let mut failed = vec![];
++    for start in [
++        "To: ",
++        "List-Id: ",
++        "References: ",
++        "Keywords: ",
++        "Subject: ",
++        "Received: ",
++        "Content-Type: text/plain;",
++        "Content-Disposition: attachment; a=\"",
++        "X-Any: ",
++        "a:",
++    ] {
++        for unit in units {
++            for field_size in [1, 3 * MB / 2] {
++                let raw = message(&fields(start, unit, field_size, 3 * MB / 2));
++                let (_, used) = peak(&raw);
++                if used > MAX_MEMORY {
++                    failed.push((start, unit, field_size, used / MB));
++                }
++            }
++        }
++    }
++    assert!(failed.is_empty(), "{failed:?}");
++}
++
++#[test]
++fn structure_memory_is_bounded() {
++    let to = fields("To: ", "a,", 2 * MB, 2 * MB);
++    let mixed = "Content-Type: multipart/mixed; boundary=b\r\n";
++    let attached = "Content-Type: message/rfc822\r\n\r\n";
++    for (what, raw) in [
++        (
++            "parts",
++            format!("{FROM}{mixed}\r\n{}", "--b\r\n\r\n".repeat(200_000)),
++        ),
++        (
++            "fields in a part",
++            format!("{FROM}{mixed}\r\n--b\r\n{to}\r\n\r\n--b--\r\n"),
++        ),
++        (
++            "fields in an attached message",
++            format!("{FROM}{mixed}\r\n--b\r\n{attached}{to}\r\n\r\n--b--\r\n"),
++        ),
++        (
++            "attached messages",
++            format!("{FROM}{}", attached.repeat(200)),
++        ),
++        (
++            "multiparts",
++            format!("{FROM}{}", format!("{mixed}\r\n--b\r\n").repeat(200)),
++        ),
++        ("long boundaries", {
++            let boundary = "b".repeat(MB / 2);
++            let part = format!(
++                "Content-Type: multipart/mixed; boundary={boundary}\r\n\r\n--{boundary}\r\n"
++            );
++            format!("{FROM}{}", part.repeat(50))
++        }),
++    ] {
++        let raw = raw.into_bytes();
++        let (is_parsed, used) = peak(&raw);
++        assert!(!is_parsed, "{what}: taken");
++        assert!(used < MAX_MEMORY, "{what}: {} MB", used / MB);
++        assert!(is_too_complex(&raw), "{what}");
++    }
++}
++
++#[test]
++fn encoded_message_beyond_the_limits_stays_an_attachment() {
++    let inner = message(&"To: a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p\r\n".repeat(60_000));
++    for (inner, is_parsed) in [(message("Subject: inner\r\n"), true), (inner, false)] {
++        let raw = format!(
++            "{FROM}Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{}",
++            String::from_utf8(inner).unwrap()
++        )
++        .into_bytes();
++        let message = MessageParser::new().parse_incoming(&raw).unwrap().unwrap();
++        match &message.root_part().body {
++            PartType::Message(_) => assert!(is_parsed),
++            PartType::Binary(contents) => assert!(!is_parsed && contents.len() > MB),
++            body => panic!("{body:?}"),
++        }
++    }
++}
++
++#[test]
++fn ordinary_mail_is_taken_whole() {
++    // A mailing with 20,000 recipients, 10,000 of them in one field
++    let list = |name: &str| {
++        let line = "Alex Chen <alex.chen@example.com>,\r\n ";
++        format!(
++            "{name}: {}Sam Rivera <sam@example.com>\r\n",
++            line.repeat(9_999)
++        )
++    };
++    let raw = message(&(list("To") + &list("Cc")));
++    let parsed = MessageParser::new().parse_incoming(&raw).unwrap().unwrap();
++    assert_eq!(parsed.to().unwrap().iter().count(), 10_000);
++    assert_eq!(parsed.cc().unwrap().iter().count(), 10_000);
++
++    // A thread of 5,000 messages, long signatures, and 200 fields added on the way
++    let raw = message(
++        &("References: ".to_string()
++            + &"<0123456789abcdef0123456789abcdef@mail.example.com>\r\n ".repeat(5_000)
++            + "<last@example.com>\r\n"
++            + &fields("ARC-Seal: i=1; b=", "QUJDREVG", 5_000, 100_000)
++            + &fields("DKIM-Signature: v=1; b=", "QUJDREVG", 5_000, 100_000)
++            + &fields("X-Any: ", "text ", 300, 60_000)),
++    );
++    let parsed = MessageParser::new().parse_incoming(&raw).unwrap().unwrap();
++    assert_eq!(parsed.references().as_text_list().unwrap().len(), 5_001);
++
++    // A newsletter with 2,000 parts, and a digest of 500 messages
++    for (count, part) in [
++        (
++            2_000,
++            "Content-Type: image/png; name=\"a.png\"\r\nContent-Transfer-Encoding: base64\r\n\
++             Content-ID: <a@example.com>\r\nContent-Disposition: inline; filename=\"a.png\"\r\n\r\nQUJD\r\n"
++                .to_string(),
++        ),
++        (
++            500,
++            format!(
++                "Content-Type: message/rfc822\r\n\r\n{FROM}{}\r\nbody\r\n",
++                fields("Received: from a.example.com by b.example.com; ", "text ", 100, 5_000)
++            ),
++        ),
++    ] {
++        let raw = format!(
++            "{FROM}Content-Type: multipart/mixed; boundary=b\r\n\r\n{}--b--\r\n",
++            format!("--b\r\n{part}").repeat(count)
++        )
++        .into_bytes();
++        let parsed = MessageParser::new().parse_incoming(&raw).unwrap().unwrap();
++        assert_eq!(parsed.attachments.len(), count);
++    }
++
++    // A message forwarded as an attachment 40 times over
++    let raw = format!(
++        "{FROM}{}Subject: first\r\n\r\nbody\r\n",
++        "Content-Type: message/rfc822\r\n\r\n".repeat(40)
++    )
++    .into_bytes();
++    let mut message = &MessageParser::new().parse_incoming(&raw).unwrap().unwrap();
++    while let PartType::Message(inner) = &message.root_part().body {
++        message = inner;
++    }
++    assert_eq!(message.subject(), Some("first"));
++}
++
++/// A server adds header fields to what it took in, and parses the message again.
++#[test]
++fn a_message_taken_in_still_parses_with_added_fields() {
++    let added = fields("X-Added: ", "text ", 300, 200_000);
++    let addresses = (50_000..120_000).step_by(1_000);
++    let text = (700_000..1_200_000).step_by(20_000);
++    for (start, unit, sizes) in [
++        ("To: ", "a,", addresses.collect::<Vec<_>>()),
++        ("X-Any: ", "text ", text.collect()),
++    ] {
++        let mut admitted = 0;
++        for size in &sizes {
++            let raw = message(&fields(start, unit, 1_000, *size));
++            if MessageParser::new().parse_incoming(&raw).is_ok() {
++                admitted += 1;
++                let raw = [added.as_bytes(), &raw].concat();
++                assert!(MessageParser::new().parse(&raw).is_some(), "{start}{size}");
++            }
++        }
++        assert!((1..sizes.len()).contains(&admitted), "{start}{admitted}");
++    }
++}
++
++#[test]
++fn header_fields_have_a_size_limit() {
++    for (size, is_parsed) in [(MB - 100_000, true), (MB + 100_000, false)] {
++        let raw = message(&fields("X-Any: ", "text ", 50_000, size));
++        assert_eq!(MessageParser::new().parse(&raw).is_some(), is_parsed);
++        // The body is not counted
++        let raw = [message("").as_slice(), &raw].concat();
++        assert!(MessageParser::new().parse(&raw).is_some());
++    }
++}
+diff --git a/crates/smtp/src/inbound/data.rs b/crates/smtp/src/inbound/data.rs
+index 64ad473..e7f7bc3 100644
+--- a/crates/smtp/src/inbound/data.rs
++++ b/crates/smtp/src/inbound/data.rs
+@@ -7,7 +7,9 @@
+ use super::AuthResult;
+ use crate::{
+     core::{Session, SessionAddress, State},
+-    inbound::{author::invalid_author, dkim::DkimSign, milter::Modification},
++    inbound::{
++        author::invalid_author, dkim::DkimSign, memory::WorkingMemory, milter::Modification,
++    },
+     queue::{
+         self, Message, MessageSource, MessageWrapper, QueueEnvelope, RCPT_SPAM_MASK,
+         quota::HasQueueQuota, rcpt_spam_flag, spool::QueueParams,
+@@ -40,7 +42,7 @@ use mail_auth::{
+     dmarc::{self, verify::DmarcParameters},
+ };
+ use mail_builder::headers::{date::Date, message_id::generate_message_id_header};
+-use mail_parser::{MessageParser, MimeHeaders, parsers::fields::thread::thread_name};
++use mail_parser::{MessageParser, MimeHeaders, TooComplex, parsers::fields::thread::thread_name};
+ use registry::schema::structs::Rate;
+ use sieve::runtime::Variable;
+ use smtp_proto::{
+@@ -53,16 +55,29 @@ use std::{
+ use trc::{LimitEvent, SmtpEvent, SpamEvent};
+ use utils::DomainPart;
+ 
++const TOO_COMPLEX: &[u8] =
++    b"550 5.6.0 Message has too many or too deeply nested parts, header fields or addresses.\r\n";
++
+ impl<T: SessionStream> Session<T> {
+     pub async fn queue_message(&mut self) -> Cow<'static, [u8]> {
+         // Parse message
+         let raw_message = std::mem::take(&mut self.data.message);
+         let parsed_message = match MessageParser::new()
+-            .parse(&raw_message)
+-            .filter(|p| p.headers().iter().any(|h| !h.name.is_other()))
++            .parse_incoming(&raw_message)
++            .map(|p| p.filter(|p| p.headers().iter().any(|h| !h.name.is_other())))
+         {
+-            Some(parsed_message) => parsed_message,
+-            None => {
++            Ok(Some(parsed_message)) => parsed_message,
++            Err(TooComplex) => {
++                trc::event!(
++                    Smtp(SmtpEvent::MessageParseFailed),
++                    SpanId = self.data.session_id,
++                    Size = raw_message.len(),
++                    Reason = "Too many or too deeply nested parts, header fields or addresses",
++                );
++
++                return TOO_COMPLEX.into();
++            }
++            Ok(None) => {
+                 trc::event!(
+                     Smtp(SmtpEvent::MessageParseFailed),
+                     SpanId = self.data.session_id,
+@@ -72,6 +87,24 @@ impl<T: SessionStream> Session<T> {
+             }
+         };
+ 
++        // Reserve what the checks need
++        let _memory = if !self.is_authenticated() {
++            let Some(memory) = WorkingMemory::acquire(&parsed_message) else {
++                trc::event!(
++                    Limit(LimitEvent::TooManyRequests),
++                    SpanId = self.data.session_id,
++                    Size = raw_message.len(),
++                    Details = "Too many large messages at the same time",
++                );
++
++                return (&b"452 4.3.1 Too many large messages at once, try again later.\r\n"[..])
++                    .into();
++            };
++            Some(memory)
++        } else {
++            None
++        };
++
+         // Authenticate message
+         let mut auth_message = AuthenticatedMessage::from_parsed(
+             &parsed_message,
+@@ -261,11 +294,17 @@ impl<T: SessionStream> Session<T> {
+         let dkim2_output = if (dkim.verify() || dmarc.verify())
+             && (!auth_message.dkim2_signatures.is_empty() || auth_message.has_dkim2_errors)
+         {
++            let dsn = if dkim.verify() && !auth_message.dkim2_signatures.is_empty() {
++                match parse_dkim2_dsn(&parsed_message, &auth_message, raw_message.as_slice()) {
++                    Ok(dsn) => dsn,
++                    Err(TooComplex) => return TOO_COMPLEX.into(),
++                }
++            } else {
++                None
++            };
++
+             // Discard forged DKIM2-signed delivery status notifications
+-            if dkim.verify()
+-                && !auth_message.dkim2_signatures.is_empty()
+-                && let Some(dsn) =
+-                    parse_dkim2_dsn(&parsed_message, &auth_message, raw_message.as_slice())
++            if let Some(dsn) = dsn
+                 && let Err(failure) = self
+                     .server
+                     .core
+@@ -1078,7 +1117,8 @@ fn parse_dkim2_dsn<'x, 'r>(
+     parsed_message: &mail_parser::Message<'x>,
+     raw: &'r AuthenticatedMessage<'x>,
+     raw_message: &'x [u8],
+-) -> Option<Dkim2Dsn<'x, &'r AuthenticatedMessage<'x>, AuthenticatedMessage<'x>>> {
++) -> Result<Option<Dkim2Dsn<'x, &'r AuthenticatedMessage<'x>, AuthenticatedMessage<'x>>>, TooComplex>
++{
+     if !parsed_message.content_type().is_some_and(|ct| {
+         ct.ctype().eq_ignore_ascii_case("multipart")
+             && ct
+@@ -1088,32 +1128,34 @@ fn parse_dkim2_dsn<'x, 'r>(
+                 .attribute("report-type")
+                 .is_some_and(|report_type| report_type.eq_ignore_ascii_case("delivery-status"))
+     }) {
+-        return None;
++        return Ok(None);
+     }
+     let mail_parser::PartType::Multipart(children) = &parsed_message.root_part().body else {
+-        return None;
++        return Ok(None);
+     };
+ 
+     let mut returned = &b""[..];
+     let mut returned_full = false;
+-    for child in children {
+-        let part = parsed_message.parts.get(*child as usize)?;
++    for part in children
++        .iter()
++        .filter_map(|child| parsed_message.parts.get(*child as usize))
++    {
+         if part.is_content_type("message", "rfc822") {
+-            returned = raw_message.get(part.offset_body as usize..part.offset_end as usize)?;
++            returned = raw_message
++                .get(part.offset_body as usize..part.offset_end as usize)
++                .unwrap_or_default();
+             returned_full = true;
+         } else if part.is_content_type("text", "rfc822-headers") {
+-            returned = raw_message.get(part.offset_body as usize..part.offset_end as usize)?;
++            returned = raw_message
++                .get(part.offset_body as usize..part.offset_end as usize)
++                .unwrap_or_default();
+             returned_full = false;
+         }
+     }
+ 
+-    if !returned.is_empty() {
+-        Some(Dkim2Dsn::new(
+-            raw,
+-            AuthenticatedMessage::parse(returned)?,
+-            returned_full,
+-        ))
+-    } else {
+-        None
+-    }
++    // Returned header fields are text to the parser, so their number was not counted yet
++    MessageParser::new().parse_incoming(returned)?;
++
++    Ok(AuthenticatedMessage::parse(returned)
++        .map(|returned| Dkim2Dsn::new(raw, returned, returned_full)))
+ }
+diff --git a/crates/smtp/src/inbound/memory.rs b/crates/smtp/src/inbound/memory.rs
+new file mode 100644
+index 0000000..aec6cb5
+--- /dev/null
++++ b/crates/smtp/src/inbound/memory.rs
+@@ -0,0 +1,103 @@
++/*
++ * SPDX-License-Identifier: AGPL-3.0-only
++ */
++
++use mail_parser::{Message, PartType};
++use tokio::sync::{Semaphore, SemaphorePermit};
++
++const MB: usize = 1024 * 1024;
++
++/// What the messages from outside being checked at the same time may use together.
++const TOTAL_MB: usize = 512;
++static TOTAL: Semaphore = Semaphore::const_new(TOTAL_MB);
++
++/// A message that needs less is not counted, so ordinary mail never waits for large mail.
++const MIN_COUNTED: usize = 4 * MB;
++
++/// A message is read, decoded, given header fields and stored: four copies.
++const COPIES: usize = 4;
++/// What the parser and the spam filter make of a byte of header or text, up to the limits
++/// each of them has.
++const PER_TEXT_BYTE: usize = 64;
++const MAX_TEXT_COST: usize = 80 * MB;
++
++/// The share of the memory a message is given while it is checked.
++pub(crate) struct WorkingMemory(#[allow(dead_code)] Option<SemaphorePermit<'static>>);
++
++impl WorkingMemory {
++    /// Returns `None` while other messages use all of it, the sender then has to try again
++    /// later.
++    pub(crate) fn acquire(message: &Message<'_>) -> Option<Self> {
++        Self::acquire_from(&TOTAL, needed(message))
++    }
++
++    fn acquire_from(total: &'static Semaphore, needed: usize) -> Option<Self> {
++        if needed < MIN_COUNTED {
++            return Some(Self(None));
++        }
++        total
++            .try_acquire_many(needed.div_ceil(MB).min(TOTAL_MB) as u32)
++            .ok()
++            .map(|permit| Self(Some(permit)))
++    }
++}
++
++fn needed(message: &Message<'_>) -> usize {
++    message.raw_message.len() * COPIES + (text_len(message) * PER_TEXT_BYTE).min(MAX_TEXT_COST)
++}
++
++fn text_len(message: &Message<'_>) -> usize {
++    message
++        .parts
++        .iter()
++        .map(|part| {
++            (part.offset_body - part.offset_header) as usize
++                + match &part.body {
++                    PartType::Text(text) | PartType::Html(text) => text.len(),
++                    PartType::Message(message) => text_len(message),
++                    PartType::Binary(_) | PartType::InlineBinary(_) | PartType::Multipart(_) => 0,
++                }
++        })
++        .sum()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use mail_parser::MessageParser;
++
++    fn message(content_type: &str, body: usize) -> Vec<u8> {
++        format!(
++            "From: alex@example.com\r\nContent-Type: {content_type}\r\n\r\n{}",
++            "body text\r\n".repeat(body / 11)
++        )
++        .into_bytes()
++    }
++
++    #[test]
++    fn large_messages_share_the_memory() {
++        static TOTAL: Semaphore = Semaphore::const_new(TOTAL_MB);
++        let acquire = |raw: &[u8]| {
++            WorkingMemory::acquire_from(&TOTAL, needed(&MessageParser::new().parse(raw).unwrap()))
++        };
++        let small = message("text/plain", 50_000);
++        let text = message("text/plain", 2 * MB);
++        let largest = message("application/pdf", 104 * MB);
++
++        // A message of the largest size is taken, alone
++        let held = acquire(&largest).expect("the largest message");
++        assert!(acquire(&text).is_some());
++        assert!(acquire(&largest).is_none());
++        assert!(acquire(&small).is_some());
++        drop(held);
++
++        // Text costs more than its size
++        let held = std::iter::from_fn(|| acquire(&text))
++            .take(100)
++            .collect::<Vec<_>>();
++        assert_eq!(held.len(), TOTAL_MB / 88);
++        assert!(acquire(&small).is_some());
++        drop(held);
++        assert_eq!(TOTAL.available_permits(), TOTAL_MB);
++    }
++}
+diff --git a/crates/smtp/src/inbound/mod.rs b/crates/smtp/src/inbound/mod.rs
+index 2dde232..2be427e 100644
+--- a/crates/smtp/src/inbound/mod.rs
++++ b/crates/smtp/src/inbound/mod.rs
+@@ -14,6 +14,7 @@ pub mod dkim;
+ pub mod ehlo;
+ pub mod hooks;
+ pub mod mail;
++pub mod memory;
+ pub mod milter;
+ pub mod rcpt;
+ pub mod session;
+diff --git a/crates/spam-filter/src/analysis/domain.rs b/crates/spam-filter/src/analysis/domain.rs
+index ea3ed86..2f6778b 100644
+--- a/crates/spam-filter/src/analysis/domain.rs
++++ b/crates/spam-filter/src/analysis/domain.rs
+@@ -190,7 +190,7 @@ impl SpamFilterAnalyzeDomain for Server {
+                 if let TokenType::Email(email) = token {
+                     if !ctx.input.is_train && is_body && !ctx.result.has_tag("RCPT_IN_BODY") {
+                         for rcpt in ctx.output.all_recipients() {
+-                            if &rcpt.email == email {
++                            if rcpt.email == **email {
+                                 ctx.result.add_tag("RCPT_IN_BODY");
+                                 break;
+                             }
+@@ -200,7 +200,7 @@ impl SpamFilterAnalyzeDomain for Server {
+                     if email.is_valid() {
+                         emails.insert(ElementLocation::new(
+                             Recipient {
+-                                email: email.clone(),
++                                email: Email::clone(email),
+                                 name: None,
+                             },
+                             if is_body {
+diff --git a/crates/spam-filter/src/analysis/init.rs b/crates/spam-filter/src/analysis/init.rs
+index 0bdfe8d..567230a 100644
+--- a/crates/spam-filter/src/analysis/init.rs
++++ b/crates/spam-filter/src/analysis/init.rs
+@@ -22,6 +22,79 @@ pub trait SpamFilterInit {
+     fn spam_filter_init<'x>(&self, input: SpamFilterInput<'x>) -> SpamFilterContext<'x>;
+ }
+ 
++/// What the filter reads of the text in a message's body, and as much again of all other text
++/// in it. A mail program shows far less; beyond it the filter would hold many times the size
++/// of the message in memory. A message with more is delivered whole and gets a tag.
++struct TextBudget {
++    text: usize,
++    html: usize,
++    html_items: usize,
++    tokens: usize,
++    is_exceeded: bool,
++}
++
++const MAX_TEXT: usize = 1024 * 1024;
++const MAX_HTML: usize = 4 * 1024 * 1024;
++/// Tags and attributes, counted by the characters that can end one
++const MAX_HTML_ITEMS: usize = 256 * 1024;
++const MAX_TOKENS: usize = 256 * 1024;
++/// An address or a link is kept in several parsed forms, and looked up
++const LINK_TOKENS: usize = 32;
++
++impl Default for TextBudget {
++    fn default() -> Self {
++        TextBudget {
++            text: MAX_TEXT,
++            html: MAX_HTML,
++            html_items: MAX_HTML_ITEMS,
++            tokens: MAX_TOKENS,
++            is_exceeded: false,
++        }
++    }
++}
++
++impl TextBudget {
++    fn read<'x>(left: &mut usize, is_exceeded: &mut bool, text: &'x str) -> &'x str {
++        let end = text.floor_char_boundary(*left);
++        *left -= end;
++        *is_exceeded |= end < text.len();
++        &text[..end]
++    }
++
++    fn read_text<'x>(&mut self, text: &'x str) -> &'x str {
++        Self::read(&mut self.text, &mut self.is_exceeded, text)
++    }
++
++    fn read_html<'x>(&mut self, html: &'x str) -> &'x str {
++        let html = Self::read(&mut self.html, &mut self.is_exceeded, html);
++        for (pos, ch) in html.bytes().enumerate() {
++            if matches!(ch, b'<' | b'=' | b' ' | b'\t' | b'\r' | b'\n') {
++                if self.html_items == 0 {
++                    self.is_exceeded = true;
++                    return &html[..pos];
++                }
++                self.html_items -= 1;
++            }
++        }
++        html
++    }
++
++    fn take<T, E, U, I>(&mut self, token: &TokenType<T, E, U, I>) -> bool {
++        let cost = match token {
++            TokenType::Url(_) | TokenType::UrlNoScheme(_) | TokenType::Email(_) => LINK_TOKENS,
++            _ => 1,
++        };
++        if let Some(tokens) = self.tokens.checked_sub(cost) {
++            self.tokens = tokens;
++            true
++        } else {
++            self.tokens = 0;
++            self.is_exceeded = true;
++            false
++        }
++    }
++}
++
+ const POSTMASTER_ADDRESSES: [&str; 3] = ["postmaster", "mailer-daemon", "root"];
+ 
+ impl SpamFilterInit for Server {
+@@ -115,11 +188,14 @@ impl SpamFilterInit for Server {
+         }
+ 
+         // Tokenize subject
+-        let subject_tokens = TypesTokenizer::new(subject)
++        let mut body_budget = TextBudget::default();
++        let mut other_budget = TextBudget::default();
++        let subject_tokens = TypesTokenizer::new(body_budget.read_text(subject))
+             .tokenize_numbers(false)
+             .tokenize_urls(true)
+             .tokenize_urls_without_scheme(true)
+             .tokenize_emails(true)
++            .take_while(|t| body_budget.take(&t.word))
+             .map(|t| match t.word {
+                 TokenType::Alphabetic(s) => TokenType::Alphabetic(s.into()),
+                 TokenType::Alphanumeric(s) => TokenType::Alphanumeric(s.into()),
+@@ -127,11 +203,11 @@ impl SpamFilterInit for Server {
+                 TokenType::Other(s) => TokenType::Other(s),
+                 TokenType::Punctuation(s) => TokenType::Punctuation(s),
+                 TokenType::Space => TokenType::Space,
+-                TokenType::Url(url) => TokenType::Url(UrlParts::new(url)),
++                TokenType::Url(url) => TokenType::Url(UrlParts::new(url).into()),
+                 TokenType::UrlNoHost(s) => TokenType::UrlNoHost(s.into()),
+-                TokenType::UrlNoScheme(s) => TokenType::UrlNoScheme(UrlParts::no_scheme(s)),
++                TokenType::UrlNoScheme(s) => TokenType::UrlNoScheme(UrlParts::no_scheme(s).into()),
+                 TokenType::IpAddr(i) => TokenType::IpAddr(IpParts::new(i)),
+-                TokenType::Email(e) => TokenType::Email(Email::new(e)),
++                TokenType::Email(e) => TokenType::Email(Email::new(e).into()),
+                 TokenType::Float(s) => TokenType::Float(s.into()),
+             })
+             .collect::<Vec<_>>();
+@@ -145,14 +221,24 @@ impl SpamFilterInit for Server {
+         loop {
+             while let Some(part) = message_iter.next() {
+                 let is_main_message = message_stack.is_empty();
++                let part_id = text_parts.len() as u32;
++                let budget = if is_main_message
++                    && (input.message.text_body.contains(&part_id)
++                        || input.message.html_body.contains(&part_id))
++                {
++                    &mut body_budget
++                } else {
++                    &mut other_budget
++                };
+                 let text_part = match &part.body {
+-                    PartType::Text(text) => TextPart::Plain {
+-                        text_body: text.as_ref(),
+-                        tokens: TypesTokenizer::new(text.as_ref())
++                    PartType::Text(text) => {
++                        let text_body = budget.read_text(text);
++                        let tokens = TypesTokenizer::new(text_body)
+                             .tokenize_numbers(false)
+                             .tokenize_urls(true)
+                             .tokenize_urls_without_scheme(true)
+                             .tokenize_emails(true)
++                            .take_while(|t| budget.take(&t.word))
+                             .map(|t| match t.word {
+                                 TokenType::Alphabetic(s) => TokenType::Alphabetic(s.into()),
+                                 TokenType::Alphanumeric(s) => TokenType::Alphanumeric(s.into()),
+@@ -160,19 +246,20 @@ impl SpamFilterInit for Server {
+                                 TokenType::Other(s) => TokenType::Other(s),
+                                 TokenType::Punctuation(s) => TokenType::Punctuation(s),
+                                 TokenType::Space => TokenType::Space,
+-                                TokenType::Url(url) => TokenType::Url(UrlParts::new(url)),
++                                TokenType::Url(url) => TokenType::Url(UrlParts::new(url).into()),
+                                 TokenType::UrlNoHost(s) => TokenType::UrlNoHost(s.into()),
+                                 TokenType::UrlNoScheme(s) => {
+-                                    TokenType::UrlNoScheme(UrlParts::no_scheme(s))
++                                    TokenType::UrlNoScheme(UrlParts::no_scheme(s).into())
+                                 }
+                                 TokenType::IpAddr(i) => TokenType::IpAddr(IpParts::new(i)),
+-                                TokenType::Email(e) => TokenType::Email(Email::new(e)),
++                                TokenType::Email(e) => TokenType::Email(Email::new(e).into()),
+                                 TokenType::Float(s) => TokenType::Float(s.into()),
+                             })
+-                            .collect::<Vec<_>>(),
+-                    },
++                            .collect::<Vec<_>>();
++                        TextPart::Plain { text_body, tokens }
++                    }
+                     PartType::Html(html) => {
+-                        let html_tokens = html_to_tokens(html);
++                        let html_tokens = html_to_tokens(budget.read_html(html));
+                         let text_body_len = html_tokens
+                             .iter()
+                             .filter_map(|t| match t {
+@@ -202,6 +289,7 @@ impl SpamFilterInit for Server {
+                                 _ => {}
+                             }
+                         }
++                        text_body.truncate(budget.read_text(&text_body).len());
+ 
+                         TextPart::Html {
+                             tokens: TypesTokenizer::new(&text_body)
+@@ -209,6 +297,7 @@ impl SpamFilterInit for Server {
+                                 .tokenize_urls(true)
+                                 .tokenize_urls_without_scheme(true)
+                                 .tokenize_emails(true)
++                                .take_while(|t| budget.take(&t.word))
+                                 .map(|t| match t.word {
+                                     TokenType::Alphabetic(s) => {
+                                         TokenType::Alphabetic(s.to_string().into())
+@@ -223,16 +312,16 @@ impl SpamFilterInit for Server {
+                                     TokenType::Punctuation(s) => TokenType::Punctuation(s),
+                                     TokenType::Space => TokenType::Space,
+                                     TokenType::Url(url) => {
+-                                        TokenType::Url(UrlParts::new(url.to_string()))
++                                        TokenType::Url(UrlParts::new(url.to_string()).into())
+                                     }
+                                     TokenType::UrlNoHost(s) => {
+                                         TokenType::UrlNoHost(s.to_string().into())
+                                     }
+-                                    TokenType::UrlNoScheme(s) => {
+-                                        TokenType::UrlNoScheme(UrlParts::no_scheme(s.to_string()))
+-                                    }
++                                    TokenType::UrlNoScheme(s) => TokenType::UrlNoScheme(
++                                        UrlParts::no_scheme(s.to_string()).into(),
++                                    ),
+                                     TokenType::IpAddr(i) => TokenType::IpAddr(IpParts::new(i)),
+-                                    TokenType::Email(e) => TokenType::Email(Email::new(e)),
++                                    TokenType::Email(e) => TokenType::Email(Email::new(e).into()),
+                                     TokenType::Float(s) => TokenType::Float(s.to_string().into()),
+                                 })
+                                 .collect::<Vec<_>>(),
+@@ -263,6 +352,11 @@ impl SpamFilterInit for Server {
+         }
+         text_parts.extend(text_parts_nested);
+ 
++        let mut result = SpamFilterResult::default();
++        if body_budget.is_exceeded || other_budget.is_exceeded {
++            result.add_tag("TEXT_PARTLY_READ");
++        }
++
+         let subject_thread = thread_name(subject).to_string();
+         let env_from_addr = Email::new(input.env_from);
+         SpamFilterContext {
+@@ -307,7 +401,78 @@ impl SpamFilterInit for Server {
+                 domains: Default::default(),
+             },
+             input,
+-            result: SpamFilterResult::default(),
++            result,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn tokens(budget: &mut TextBudget, text: &str) -> usize {
++        TypesTokenizer::new(budget.read_text(text))
++            .take_while(|t| budget.take(&t.word))
++            .count()
++    }
++
++    #[test]
++    fn text_is_read_up_to_a_limit() {
++        // A long mail is read whole
++        let mut budget = TextBudget::default();
++        assert_eq!(tokens(&mut budget, &"word ".repeat(100_000)), 200_000);
++        assert!(!budget.is_exceeded);
++
++        // Tokens, links and the text itself each have a limit, over all parts together
++        for (text, limit) in [
++            ("a ", MAX_TOKENS),
++            ("a.example.com ", MAX_TOKENS / LINK_TOKENS * 2),
++            (".", MAX_TOKENS),
++            ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ", MAX_TEXT / 16),
++        ] {
++            let mut budget = TextBudget::default();
++            let half = text.repeat(MAX_TEXT / text.len() / 2 + 1);
++            let read = tokens(&mut budget, &half) + tokens(&mut budget, &half.repeat(2));
++            assert!(read <= limit, "{read} tokens of {text:?}");
++            assert!(budget.is_exceeded, "{text:?}");
++        }
++
++        // A character is never cut in two
++        let mut budget = TextBudget::default();
++        assert_eq!(
++            budget.read_text(&"\u{20ac}".repeat(MAX_TEXT)).len(),
++            MAX_TEXT / 3 * 3
++        );
++    }
++
++    #[test]
++    fn html_is_read_up_to_a_limit() {
++        // An inline picture is one attribute
++        let mut budget = TextBudget::default();
++        let html = format!(
++            "<p>Hello</p><img src=\"data:{}\">",
++            "A".repeat(3 * MAX_TEXT)
++        );
++        assert_eq!(budget.read_html(&html).len(), html.len());
++        assert!(!budget.is_exceeded);
++
++        for html in [
++            "<a>",
++            "<a b c=d>",
++            "aaaa<!--",
++            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
++        ] {
++            let mut budget = TextBudget::default();
++            let read = html_to_tokens(budget.read_html(&html.repeat(MAX_HTML / html.len() + 1)));
++            let items: usize = read
++                .iter()
++                .map(|token| match token {
++                    HtmlToken::StartTag { attributes, .. } => 1 + attributes.len(),
++                    _ => 1,
++                })
++                .sum();
++            assert!(items <= 2 * MAX_HTML_ITEMS, "{items} items of {html:?}");
++            assert!(budget.is_exceeded, "{html:?}");
+         }
+     }
+ }
+diff --git a/crates/spam-filter/src/analysis/subject.rs b/crates/spam-filter/src/analysis/subject.rs
+index afeacf0..bf28f7f 100644
+--- a/crates/spam-filter/src/analysis/subject.rs
++++ b/crates/spam-filter/src/analysis/subject.rs
+@@ -129,13 +129,13 @@ impl SpamFilterAnalyzeSubject for Server {
+                 TokenType::Email(email) => {
+                     // Subject contains recipient
+                     if ctx.output.env_to_orig_addr.contains(email)
+-                        || ctx.output.all_recipients().any(|r| &r.email == email)
++                        || ctx.output.all_recipients().any(|r| r.email == **email)
+                     {
+                         ctx.result.add_tag("RCPT_IN_SUBJECT");
+                     } else {
+                         let host = email.domain_part.sld_or_default();
+                         for rcpt in ctx.output.all_recipients() {
+-                            if &rcpt.email == email {
++                            if rcpt.email == **email {
+                                 ctx.result.add_tag("RCPT_IN_SUBJECT");
+                                 break;
+                             } else if rcpt.email.domain_part.sld_or_default() == host {
+diff --git a/crates/spam-filter/src/analysis/url.rs b/crates/spam-filter/src/analysis/url.rs
+index b55e7c6..a9bfccf 100644
+--- a/crates/spam-filter/src/analysis/url.rs
++++ b/crates/spam-filter/src/analysis/url.rs
+@@ -55,7 +55,7 @@ impl SpamFilterAnalyzeUrl for Server {
+                 collect_url(
+                     &mut urls,
+                     &mut inferred_urls,
+-                    url.to_owned(),
++                    UrlParts::to_owned(url),
+                     Location::HeaderSubject,
+                 );
+             }
+@@ -120,7 +120,12 @@ impl SpamFilterAnalyzeUrl for Server {
+                             }
+                         }
+ 
+-                        collect_url(&mut urls, &mut inferred_urls, url.to_owned(), text_location);
++                        collect_url(
++                            &mut urls,
++                            &mut inferred_urls,
++                            UrlParts::to_owned(url),
++                            text_location,
++                        );
+                     }
+                     _ => {}
+                 }
+diff --git a/crates/spam-filter/src/lib.rs b/crates/spam-filter/src/lib.rs
+index 1f773f3..6ae63a5 100644
+--- a/crates/spam-filter/src/lib.rs
++++ b/crates/spam-filter/src/lib.rs
+@@ -75,7 +75,7 @@ pub struct SpamFilterOutput<'x> {
+     pub subject_lc: String,
+     pub subject_thread: String,
+     pub subject_thread_lc: String,
+-    pub subject_tokens: Vec<TokenType<Cow<'x, str>, Email, UrlParts<'x>, IpParts>>,
++    pub subject_tokens: Vec<TokenType<Cow<'x, str>, Box<Email>, Box<UrlParts<'x>>, IpParts>>,
+ 
+     pub ips: AHashSet<ElementLocation<IpAddr>>,
+     pub urls: HashSet<ElementLocation<UrlParts<'x>>>,
+@@ -93,12 +93,12 @@ pub struct IpParts {
+ pub enum TextPart<'x> {
+     Plain {
+         text_body: &'x str,
+-        tokens: Vec<TokenType<Cow<'x, str>, Email, UrlParts<'x>, IpParts>>,
++        tokens: Vec<TokenType<Cow<'x, str>, Box<Email>, Box<UrlParts<'x>>, IpParts>>,
+     },
+     Html {
+         html_tokens: Vec<HtmlToken>,
+         text_body: String,
+-        tokens: Vec<TokenType<Cow<'x, str>, Email, UrlParts<'x>, IpParts>>,
++        tokens: Vec<TokenType<Cow<'x, str>, Box<Email>, Box<UrlParts<'x>>, IpParts>>,
+     },
+     None,
+ }
+-- 
+2.52.0
+

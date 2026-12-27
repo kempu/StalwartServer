@@ -23,7 +23,7 @@ Work Suite, on what the server sends and shows in place of the vendor's. `0029` 
 accounts a signed-in person can find, and `0030` about whose replies the spam filter trusts.
 `0040` to `0048` are security fixes about what one person can reach, change or pass on of another's:
 some from upstream's 0.16 branch after 0.16.27, some from its 1.x releases, and `0048` this
-repository's own. `0060` to `0064` close holes in what a stranger's mail, or a user's own filter,
+repository's own. `0060` to `0065` close holes in what a stranger's mail, or a user's own filter,
 can make the server do, and set the TLS it offers.
 `0008` to `0023` are security fixes upstream made after 0.16.27, the last 0.16 release, in its
 1.x releases (v1.0.0 to v1.2.1), which change the database layout and so cannot simply be run
@@ -76,9 +76,10 @@ comes from. Each patch's commit message says what it changes.
 | [`0062`](patches/0062-control-characters-never-reach-smtp-or-headers.patch) | A line break encoded in a delivery-notification parameter (`ENVID`, `ORCPT`), or in the address of a Sieve `redirect` or `notify`, was written as a line break into the SMTP conversation with the next server, or into the headers of the notification. | Such a parameter or address is refused where it arrives, and the client that writes `MAIL FROM` and `RCPT TO` refuses it too. |
 | [`0063`](patches/0063-sieve-scripts-have-a-work-budget.patch) | A user's Sieve script was limited in the number of instructions, not in what one costs: a regular expression with backtracking, a `*?*?…` match or a replacement that grows a variable kept a thread busy for minutes per message. A `notify` by mail did not count as an outgoing message. Vacation replies and notifications also answered automated mail (`Auto-Submitted`), a header the engine no longer recognised. | Every search, copy and comparison is charged to one budget per run. A script that uses it up stops, and the message is kept in the Inbox. Expressions of users' scripts run on an engine without backtracking; a look-around, a back-reference and the other constructs that need it are refused when the script is saved. `notify` counts as an outgoing message. Automated mail gets no reply or notification. |
 | [`0064`](patches/0064-listeners-prefer-post-quantum-tls.patch) | The TLS listeners preferred X25519, and offered X25519, P-256 and TLS 1.2 on every port. A listener whose TLS could not be configured came up in plain text. | `SecP384r1MLKEM1024`, then `X25519MLKEM768`, then P-384, on TLS 1.3 only. Port 25 alone also takes TLS 1.2, X25519 and P-256, last: other mail servers without anything better would otherwise deliver in plain text. ACME and self-signed certificates have P-384 keys. A listener whose TLS cannot be configured does not start. |
+| [`0065`](patches/0065-parsing-a-message-has-a-memory-bound.patch) | Parsing a message, and the spam filter's reading of its text, used up to 240 times its size in memory: a list of one-letter addresses, a body of one-letter words or many empty parts of a few megabytes took a gigabyte. Messages nested in one another ended the server with 1 MB. Port 25 takes 100 MB from anyone. | The parser spends at most 16 MB on a message's parts, header fields, addresses and other list items, attached messages included, follows at most 100 levels, and takes 1 MB of header fields. Port 25 takes three quarters of that and answers `550 5.6.0` beyond it: about 20,000 recipients in `To` and `Cc`, or 3,000 attachments, still pass. Nothing is left out of a message that is taken. The spam filter reads 1 MB of text (4 MB of HTML) of the body, and as much of the attached texts; a message with more is delivered whole and tagged `TEXT_PARTLY_READ`. Large messages from outside share 512 MB while they are checked, and wait (`452`) when it is used up. |
 
 `0001` and `0002` change what is stored in the index, so a deployment has to run a store-wide
-reindex once (`0003` to `0064` do not touch the index). The image says which index it writes: the label
+reindex once (`0003` to `0065` do not touch the index). The image says which index it writes: the label
 `io.github.kempu.stalwart-server.search-index-format` (from `SEARCH_INDEX_FORMAT` in
 `upstream.lock`) changes exactly when the index does, so a deployment can compare it with what
 its database was last reindexed to and reindex only then. The harness's `rollout` mode rehearses
@@ -129,15 +130,20 @@ the report limits hold; that no address or parameter with a line break is writte
 `0063` in `cargo test -p sieve-rs --lib` (addresses and headers a script makes; that every costly
 instruction ends within the budget, that ordinary scripts are not limited, and which expressions
 are refused), and `0064` in `cargo test -p common --lib config::server::tls` (the group and
-version real handshakes agree on, per port). The hardening harness below checks them on a running
-server.
+version real handshakes agree on, per port). `0065` carries tests in
+`cargo test -p mail-parser --features full_encoding` (what crafted header fields and parts make the
+parser allocate, measured at the allocator; that ordinary large mail is taken whole; that a message
+that was taken in still parses with the fields the server adds), in `-p smtp` as above (how large
+messages share the memory) and in `-p spam-filter --lib` (how much text is read). The hardening
+harness below checks them on a running server.
 
-### The Sieve engine
+### The Sieve engine and the mail parser
 
-Stalwart takes its Sieve engine, `sieve-rs`, from crates.io. `0062` and `0063` change it, so
-`scripts/ci-prepare.sh` also clones that crate at the commit `upstream.lock` pins into
-`src/crates/sieve-rs`, and `0062` points the workspace at it. The changes are then ordinary
-patches here, reviewed and applied like the others, instead of a fork published elsewhere.
+Stalwart takes its Sieve engine, `sieve-rs`, and its mail parser, `mail-parser`, from crates.io.
+`0062` and `0063` change the first and `0065` the second, so `scripts/ci-prepare.sh` also clones
+those crates at the commits `upstream.lock` pins into `src/crates/`, and `0062` and `0065` point
+the workspace at them. The changes are then ordinary patches here, reviewed and applied like the
+others, instead of a fork published elsewhere.
 
 ## Building
 
@@ -329,11 +335,12 @@ harness/run.sh hardening stock             # upstream's image: records the holes
 harness/run.sh hardening patched IMAGE     # a patched image
 ```
 
-`hardening` measures `0060` and `0062` to `0064` on a running server: which TLS groups and
+`hardening` measures `0060` and `0062` to `0065` on a running server: which TLS groups and
 versions port 465 and port 25 agree on, and which they prefer; that a malformed `From` is refused
 and an ordinary one is not; that a line break in `ENVID` or `ORCPT` is refused; that a script with a
-backtracking expression cannot be saved; and that a message whose script would run for minutes
-arrives within one. It needs an OpenSSL of 3.5 or later on the host, for the post-quantum groups.
+backtracking expression cannot be saved; that a message whose script would run for minutes
+arrives within one; and how much memory the server, in a container of 1280 MB, uses for one crafted
+message near the size limit. It needs an OpenSSL of 3.5 or later on the host, for the post-quantum groups.
 Run it with the image being deployed, and on every upstream update.
 
 ## Hygiene

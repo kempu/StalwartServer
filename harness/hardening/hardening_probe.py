@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The hardening probe: what the server refuses, seen from outside.
 
-Four claims are measured here, never read from source:
+Five claims are measured here, never read from source:
 
   1. Mail whose From address the DMARC check would read as another domain than a mail program
      shows is refused on port 25 (patch 0060). Upstream takes it.
@@ -14,6 +14,9 @@ Four claims are measured here, never read from source:
      SecP384r1MLKEM1024, X25519MLKEM768 or P-384 and nothing else, with a P-384 key. Port 25
      prefers the same, and also takes TLS 1.2, X25519 and P-256 from a sender that has nothing
      better, because that sender would otherwise send its mail unencrypted.
+  5. A message from outside does not make the server use memory out of proportion to it
+     (patch 0065). The container has 1280 MB. Upstream dies of one message of 2 MB with nested
+     parts, or of one near the size limit with a long address list or a text of short words.
 
 Run through `run.sh hardening EXPECT [IMAGE]`, EXPECT being `stock` or `patched`. It needs an
 `openssl` of at least 3.5, the first with ML-KEM.
@@ -21,6 +24,7 @@ Run through `run.sh hardening EXPECT [IMAGE]`, EXPECT being `stock` or `patched`
 Standard library only, and every name and address in it is invented.
 """
 
+import json
 import os
 import smtplib
 import ssl
@@ -40,6 +44,9 @@ SENDER = "alex.chen@sender.harness.example.org"
 QUIET = 60
 # Port 25 takes five connections a second from one address and closes the rest.
 PACE = 0.3
+MB = 1024 * 1024
+# Just below the 100 MB a message may have
+LARGEST = 99 * MB
 
 FAILURES = []
 
@@ -56,12 +63,12 @@ def message(sender, subject, body="A message the hardening harness sent.\r\n"):
             f"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}").encode()
 
 
-def send(raw):
+def send(raw, sender=SENDER, timeout=60):
     """Delivers a message and returns the answer to it."""
     time.sleep(PACE)
-    with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=60) as s:
+    with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=timeout) as s:
         s.ehlo("sender.harness.example.org")
-        for code, answer in [s.mail(SENDER), s.rcpt(p.USER)]:
+        for code, answer in [s.mail(sender), s.rcpt(p.USER)]:
             if code != 250:
                 raise SystemExit(f"the envelope was refused: {code} {answer}")
         return s.data(raw)
@@ -113,7 +120,8 @@ def check_sieve(patched):
     _, error = validate(sess, acc, rule(r"(?=x)(a+)\\1"))
     expect((error is not None) == patched, f"a script that needs backtracking is answered {error!r}")
 
-    script = 'require ["body"]; if body :raw :matches "*' + "?" * 4000 + 'b" { discard; }'
+    patterns = ", ".join('"*' + "?" * (4000 - i) + 'b"' for i in range(20))
+    script = f'require ["body"]; if body :raw :matches [{patterns}] {{ discard; }}'
     blob, error = validate(sess, acc, script)
     expect(error is None, f"the slow script is accepted ({error})")
     p.call(SIEVE, ["SieveScript/set", {"accountId": acc, "create": {"s": {"name": "slow", "blobId": blob}},
@@ -176,6 +184,80 @@ def check_tls(patched):
     expect(("P-384" in text) == patched, "the fallback certificate has a P-384 key")
 
 
+def docker(*args):
+    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120).stdout.strip()
+
+
+def container():
+    return docker("ps", "-aq", "--filter", "label=com.docker.compose.project=stalwart-search-harness",
+                  "--filter", "label=com.docker.compose.service=stalwart")
+
+
+def restart():
+    """Starts the server afresh, so its peak memory is that of what comes next."""
+    docker("restart", "-t", "2", container())
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        try:
+            with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=5) as s:
+                s.ehlo("sender.harness.example.org")
+                return
+        except OSError:
+            time.sleep(1)
+    raise SystemExit("the server does not start again")
+
+
+def peak():
+    """The most memory the server has used since it started, in MB, or None when it is gone."""
+    if not json.loads(docker("inspect", container()))[0]["State"]["Running"]:
+        return None
+    return int(docker("exec", container(), "cat", "/sys/fs/cgroup/memory.peak")) // MB
+
+
+def crafted(fields="", content_type="text/plain; charset=utf-8", body="x\r\n"):
+    return (f"From: Alex Chen <{SENDER}>\r\nSubject: a crafted message\r\n"
+            f"Message-ID: <{uuid.uuid4().hex}@sender.harness.example.org>\r\n{fields}"
+            f"Content-Type: {content_type}\r\n\r\n{body}").encode()
+
+
+def fill(line, size):
+    return line * (size // len(line))
+
+
+def check_memory(patched):
+    attached = "Content-Type: message/rfc822\r\n\r\n"
+    addresses = "To: " + fill("a," * 30 + "\r\n ", LARGEST) + "a@example.com\r\n"
+    refused, taken = 550, 250
+    for what, expected, raw in [
+        ("nested messages, 2 MB", refused,
+         crafted(content_type="message/rfc822", body=fill(attached, 2 * MB) + "Subject: x\r\n\r\nx\r\n")),
+        ("an address list", refused, crafted(addresses)),
+        ("an address list in an attached message", refused,
+         crafted(content_type="message/rfc822", body=f"Subject: x\r\n{addresses}\r\nx\r\n")),
+        ("empty parts", refused,
+         crafted(content_type="multipart/mixed; boundary=b", body=fill("--b\r\n\r\n", LARGEST) + "--b--\r\n")),
+        ("a text of short words", taken, crafted(body=fill("a " * 30 + "\r\n", LARGEST))),
+        ("an attachment", taken, crafted(content_type="application/octet-stream", body=fill("QUJD" * 18 + "\r\n", LARGEST))),
+    ]:
+        restart()
+        try:
+            # The number of messages one sender may send in an hour is limited
+            answer = send(raw, f"alex.chen@{uuid.uuid4().hex[:8]}.harness.example.org", 300)[0]
+        except (smtplib.SMTPServerDisconnected, ConnectionError):
+            answer = None
+        # What was taken in is delivered and indexed; a server that dies takes a moment to be gone
+        time.sleep(15 if answer == taken else 5)
+        used = peak()
+        print(f"      {what}: answered {answer}, peak memory {used} MB")
+        if patched:
+            expect(answer == expected and used is not None and used < 1100, f"{what}: the server stays up")
+        elif what != "an attachment":
+            expect(used is None, f"{what}: the server dies")
+    if patched:
+        code, _ = send(message(f"Alex Chen <{SENDER}>", "after the crafted messages"))
+        expect(code == 250, f"an ordinary message is still accepted ({code})")
+
+
 def main():
     patched = {"stock": False, "patched": True}[sys.argv[1]]
     p.create_account()
@@ -183,6 +265,7 @@ def main():
     check_from(patched)
     check_envelope(patched)
     check_sieve(patched)
+    check_memory(patched)
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} check(s) failed")
     print("all checks passed")

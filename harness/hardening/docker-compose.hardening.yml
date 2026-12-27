@@ -2,6 +2,9 @@
 # Layered over ../docker-compose.yml by `run.sh hardening`. See hardening_probe.py.
 services:
   stalwart:
+    # What the largest message may cost is measured against this
+    mem_limit: 1280m
+    memswap_limit: 1280m
     ports:
       - "127.0.0.1:${HARNESS_SMTP_PORT:-12525}:25"
       - "127.0.0.1:${HARNESS_SMTPS_PORT:-12465}:465"

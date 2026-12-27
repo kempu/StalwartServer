@@ -18,6 +18,14 @@ RELEASE="v0.16.27-kempu.8"
 SIEVE_REPO="https://github.com/stalwartlabs/sieve.git"
 SIEVE_COMMIT="4d0a68e5e6ec6674d693b771eb52b9ac3a96b87b"
 
+# The mail parser, mail-parser, which upstream takes from crates.io: here its commit "v0.11.9", the
+# version upstream's Cargo.lock pins, whose src/ is the same as the published crate's. Patch 0065
+# changes it, so ci-prepare.sh puts its source into crates/mail-parser. Later releases bound a
+# message's header fields too (1.0.6), but 1.x is another parser with another interface, and
+# leaves out what is over the limit. Move it together with Stalwart, as STALWART_TAG.
+MAIL_PARSER_REPO="https://github.com/stalwartlabs/mail-parser.git"
+MAIL_PARSER_COMMIT="918cc0c891f5e2a0009ccab4e935e91f68c673be"
+
 # What the search index holds. Bump it whenever a patch (or an upstream update) changes what is
 # written to the index, and never otherwise: it is baked into the image as the label
 # io.github.kempu.stalwart-server.search-index-format, and a deployment compares that label with
@@ -53,6 +61,8 @@ SIEVE_COMMIT="4d0a68e5e6ec6674d693b771eb52b9ac3a96b87b"
 # Still "1" with 0060 to 0064: they refuse mail, bound the work of a filter or a report, and
 # change TLS. 0061 caps the words of an incoming report's own search keys, which are registry
 # rows the server writes with the report, not the message index.
+# Still "1" with 0065: a message the parser takes is parsed as before, and one it does not take is
+# refused and never indexed.
 SEARCH_INDEX_FORMAT="1"
 
 # Upstream's own image of that release, which the harness measures as the stock baseline.
