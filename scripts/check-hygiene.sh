@@ -48,7 +48,7 @@ reserved='@([a-z0-9-]+\.)*(example\.(com|net|org)|[a-z0-9-]+\.example)$'
     echo "hygiene: '$addr' is not on a reserved example domain" >&2
     echo x
   fi
-done | grep -q x && fail=1
+done | grep x >/dev/null && fail=1
 
 # 4. The private list.
 if [ -n "${HYGIENE_DENYLIST:-}" ]; then
