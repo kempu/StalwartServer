@@ -5,6 +5,10 @@ services:
     # What the largest message may cost is measured against this
     mem_limit: 1280m
     memswap_limit: 1280m
+    # Every connection is an open file, and Docker may give 1024 only: some thousand idle
+    # connections would then keep everyone out before the server's own limits are reached
+    ulimits:
+      nofile: 65536
     ports:
       - "127.0.0.1:${HARNESS_SMTP_PORT:-12525}:25"
       - "127.0.0.1:${HARNESS_SMTPS_PORT:-12465}:465"
