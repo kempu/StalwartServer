@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare a build: run the publish gate, fetch the exact upstream commit upstream.lock pins,
-# apply patches/ in order, and put the Dockerfile into that tree, which is the build context.
+# and apply patches/ in order.
 #
 # The build pipeline SOURCES this (`. scripts/ci-prepare.sh`) and reads the OUTPUT_* exports
 # as run variables, so no version is restated in the pipeline. Run by hand (bash
@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../upstream.lock
 . "$ROOT/upstream.lock"
 
-for var in STALWART_REPO STALWART_TAG STALWART_COMMIT RELEASE SEARCH_INDEX_FORMAT CHEF_IMAGE RUNTIME_IMAGE CARGO_FEATURES BUILD_JOBS; do
+for var in STALWART_REPO STALWART_TAG STALWART_COMMIT RELEASE SEARCH_INDEX_FORMAT BUILD_IMAGE RUNTIME_IMAGE CARGO_FEATURES BUILD_JOBS; do
   [ -n "${!var:-}" ] || { echo "upstream.lock sets no $var" >&2; exit 1; }
 done
 case "$RELEASE" in
@@ -39,12 +39,10 @@ for patch in "${patches[@]}"; do
   echo "applied $(basename "$patch")"
 done
 
-cp "$ROOT/Dockerfile" "$SRC/Dockerfile.stalwartserver"
-
 export OUTPUT_IMAGE_TAG="$RELEASE"
 OUTPUT_SOURCE_REVISION="$(git -C "$ROOT" rev-parse HEAD)"
 export OUTPUT_SOURCE_REVISION
-export OUTPUT_CHEF_IMAGE="$CHEF_IMAGE"
+export OUTPUT_BUILD_IMAGE="$BUILD_IMAGE"
 export OUTPUT_RUNTIME_IMAGE="$RUNTIME_IMAGE"
 export OUTPUT_CARGO_FEATURES="$CARGO_FEATURES"
 export OUTPUT_BUILD_JOBS="$BUILD_JOBS"

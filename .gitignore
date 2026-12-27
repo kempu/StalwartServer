@@ -1,2 +1,4 @@
 src/
+out/
+.build/
 __pycache__/
