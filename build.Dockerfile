@@ -6,10 +6,11 @@
 ARG BUILD_IMAGE
 
 FROM ${BUILD_IMAGE}
-# The linker for x86-64, so an arm64 machine cross-compiles
+# The linker for x86-64, so an arm64 machine cross-compiles; curl, with which the build service keeps
+# the downloaded sources for the next build
 RUN export DEBIAN_FRONTEND=noninteractive && \
     apt-get update && \
-    apt-get install -yq --no-install-recommends build-essential ca-certificates git libclang-19-dev \
+    apt-get install -yq --no-install-recommends build-essential ca-certificates curl git libclang-19-dev \
       g++-x86-64-linux-gnu binutils-x86-64-linux-gnu && \
     rm -rf /var/lib/apt/lists/* && \
     rustup target add x86_64-unknown-linux-gnu
