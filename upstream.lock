@@ -8,7 +8,7 @@
 STALWART_REPO="https://github.com/stalwartlabs/stalwart.git"
 STALWART_TAG="v0.16.27"
 STALWART_COMMIT="aa47d8ef7bfba7200d3293198ac2592747b20e73"
-RELEASE="v0.16.27-kempu.8"
+RELEASE="v0.16.27-kempu.9"
 
 # The Sieve engine, sieve-rs, which upstream takes from crates.io: here its commit "v0.7.3", the
 # version upstream's Cargo.lock pins. Its code was compared with the published crate and is the
@@ -62,7 +62,8 @@ MAIL_PARSER_COMMIT="918cc0c891f5e2a0009ccab4e935e91f68c673be"
 # change TLS. 0061 caps the words of an incoming report's own search keys, which are registry
 # rows the server writes with the report, not the message index.
 # Still "1" with 0065: a message the parser takes is parsed as before, and one it does not take is
-# refused and never indexed. Nor does 0066 change it, which bounds what is being received.
+# refused and never indexed. Nor does 0066 change it, which bounds what is being received,
+# or 0067, which lets the administrator's scripts read all of a message.
 SEARCH_INDEX_FORMAT="1"
 
 # Upstream's own image of that release, which the harness measures as the stock baseline.

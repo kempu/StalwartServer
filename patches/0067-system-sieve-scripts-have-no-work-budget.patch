@@ -1,0 +1,129 @@
+From 0142e78cc77507b79f40eb1aa97580f859174ada Mon Sep 17 00:00:00 2001
+From: Klemens Arro <1125090+kempu@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:03:34 +0200
+Subject: [PATCH 67/67] sieve: the administrator's scripts have no work budget
+
+A script that uses up its budget ends, and its message is accepted. For a
+person's own filter that is right: the message is in the Inbox. A script
+the administrator set to refuse mail failed open: one that looks for
+programs inside attachments stopped looking after a few hundred kilobytes,
+so a sender got past it by making the attachment larger.
+
+The budget is there because anyone with a mailbox can write a script. Only
+an administrator can write a system script, so these run without one, as
+they did before. What they cost grows with the message as their expressions
+make it. The limit on the instructions a script runs stays, and the size of
+a compiled expression is limited as before, which is found out when the
+script is saved.
+---
+ crates/common/src/config/mailstore/scripts.rs  |  1 +
+ crates/sieve-rs/src/lib.rs                     |  1 +
+ crates/sieve-rs/src/runtime/context.rs         |  4 ++--
+ crates/sieve-rs/src/runtime/hardening_tests.rs | 15 +++++++++++++++
+ crates/sieve-rs/src/runtime/mod.rs             | 11 +++++++++++
+ 5 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/crates/common/src/config/mailstore/scripts.rs b/crates/common/src/config/mailstore/scripts.rs
+index 0af0a2b..ed4fe35 100644
+--- a/crates/common/src/config/mailstore/scripts.rs
++++ b/crates/common/src/config/mailstore/scripts.rs
+@@ -141,6 +141,7 @@ impl Scripting {
+             .with_max_redirects(trusted.max_redirects as usize)
+             .with_max_out_messages(trusted.max_out_messages as usize)
+             .with_cpu_limit(trusted.max_cpu_cycles as usize)
++            .with_max_work(usize::MAX) // Mail a script had no budget left to check would be accepted
+             .with_max_nested_includes(trusted.max_nested_includes as usize)
+             .with_max_received_headers(trusted.max_received_headers as usize)
+             .with_default_duplicate_expiry(trusted.duplicate_expiry.into_inner().as_secs());
+diff --git a/crates/sieve-rs/src/lib.rs b/crates/sieve-rs/src/lib.rs
+index dbfe5a9..28cbae7 100644
+--- a/crates/sieve-rs/src/lib.rs
++++ b/crates/sieve-rs/src/lib.rs
+@@ -86,6 +86,7 @@ pub struct Runtime {
+     pub(crate) max_received_headers: usize,
+     pub(crate) max_header_size: usize,
+     pub(crate) max_out_messages: usize,
++    pub(crate) max_work: usize,
+     pub(crate) linear_regex: bool,
+ 
+     pub(crate) default_vacation_expiry: u64,
+diff --git a/crates/sieve-rs/src/runtime/context.rs b/crates/sieve-rs/src/runtime/context.rs
+index 067a07e..fc784f9 100644
+--- a/crates/sieve-rs/src/runtime/context.rs
++++ b/crates/sieve-rs/src/runtime/context.rs
+@@ -19,7 +19,7 @@ use super::{
+     RuntimeError, Variable,
+     actions::action_include::IncludeResult,
+     tests::{TestResult, test_envelope::parse_envelope_address},
+-    work::{self, Budget, MAX_WORK},
++    work::{self, Budget},
+ };
+ 
+ #[derive(Clone, Debug)]
+@@ -67,7 +67,7 @@ impl<'x> Context<'x> {
+             num_redirects: 0,
+             num_instructions: 0,
+             num_out_messages: 0,
+-            work_left: MAX_WORK,
++            work_left: runtime.max_work,
+             last_message_id: 0,
+             main_message_id: 0,
+             virus_status: VirusStatus::Unknown,
+diff --git a/crates/sieve-rs/src/runtime/hardening_tests.rs b/crates/sieve-rs/src/runtime/hardening_tests.rs
+index 259b2b4..6a39b29 100644
+--- a/crates/sieve-rs/src/runtime/hardening_tests.rs
++++ b/crates/sieve-rs/src/runtime/hardening_tests.rs
+@@ -238,6 +238,21 @@ fn ordinary_scripts_are_not_limited() {
+     }
+ }
+ 
++#[test]
++fn a_script_without_a_budget_reads_all_of_a_large_message() {
++    let script = format!("{REQUIRE}if body :raw :regex \"[a-z ]{{20,42}}END\" {{ discard; }}");
++    let message =
++        MESSAGE.to_string() + &"0123456789abcdef".repeat(2 << 20) + &"x".repeat(30) + "END";
++
++    let (events, error) = run(&extended(), &script, &message);
++    assert!(
++        matches!(error, Some(RuntimeError::CPULimitReached)) && is_kept(&events),
++        "{error:?} {events:?}"
++    );
++    let (events, error) = run(&extended().with_max_work(usize::MAX), &script, &message);
++    assert!(error.is_none() && !is_kept(&events), "{error:?} {events:?}");
++}
++
+ #[test]
+ fn backtracking_is_refused() {
+     let compiler = Compiler::new().with_linear_regex(true);
+diff --git a/crates/sieve-rs/src/runtime/mod.rs b/crates/sieve-rs/src/runtime/mod.rs
+index 62e27a5..ea62b6d 100644
+--- a/crates/sieve-rs/src/runtime/mod.rs
++++ b/crates/sieve-rs/src/runtime/mod.rs
+@@ -362,6 +362,7 @@ impl Runtime {
+             vacation_subject_prefix: "Auto: ".into(),
+             max_header_size: 1024,
+             max_out_messages: 3,
++            max_work: work::MAX_WORK,
+             linear_regex: false,
+             default_vacation_expiry: 30 * 86400,
+             default_duplicate_expiry: 7 * 86400,
+@@ -406,6 +407,16 @@ impl Runtime {
+         self
+     }
+ 
++    /// How much a script may look at in one run, in about bytes
++    pub fn set_max_work(&mut self, units: usize) {
++        self.max_work = units;
++    }
++
++    pub fn with_max_work(mut self, units: usize) -> Self {
++        self.max_work = units;
++        self
++    }
++
+     /// Refuse regular expressions that need backtracking
+     pub fn set_linear_regex(&mut self, value: bool) {
+         self.linear_regex = value;
+-- 
+2.52.0
+

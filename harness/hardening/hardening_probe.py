@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The hardening probe: what the server refuses, seen from outside.
 
-Six claims are measured here, never read from source:
+Seven claims are measured here, never read from source:
 
   1. Mail whose From address the DMARC check would read as another domain than a mail program
      shows is refused on port 25 (patch 0060). Upstream takes it.
@@ -22,6 +22,8 @@ Six claims are measured here, never read from source:
      Ordinary mail is taken meanwhile, and large mail again after a minute. Upstream dies of
      eleven such messages, or of fourteen such literals. It also dies of twenty messages of
      40 MB that are due for delivery at the same moment.
+  7. A script of the administrator's that refuses mail reads all of a large message (patch 0067),
+     as upstream's does.
 
 Run through `run.sh hardening EXPECT [IMAGE]`, EXPECT being `stock` or `patched`. It needs an
 `openssl` of at least 3.5, the first with ML-KEM.
@@ -152,6 +154,27 @@ def check_sieve(patched):
             # Upstream's server may answer nobody while the script runs
             pass
     expect(delivered == patched, f"the slow script's message is delivered within {QUIET} s: {delivered}")
+
+
+def check_system_script():
+    """A script that refuses mail must not run out of budget, because then the mail is accepted."""
+    script = ('require ["body", "regex", "reject"]; '
+              'if body :content "" :regex "BEGIN[a-z ]{20,42}END" { reject "550 5.7.1 found"; stop; }')
+    p.call(p.ADMIN, ["x:SieveSystemScript/set", {"create": {"s": {
+        "name": "refuses", "description": "harness", "isActive": True, "contents": script}}}, "s"], auth=p.ADMIN_AUTH)
+
+    def at_data(rule):
+        p.call(p.ADMIN, ["x:MtaStageData/set", {"update": {"singleton": {"script": rule}}}, "m"], auth=p.ADMIN_AUTH)
+        restart()
+
+    at_data({"match": {"0": {"if": "is_empty(authenticated_as)", "then": "'refuses'"}}, "else": "false"})
+    text = fill("words and more words\r\n", 90 * MB)
+    for end, want in [("", 250), ("BEGIN" + "x" * 30 + "END\r\n", 550)]:
+        started = time.time()
+        code, answer = send(message(f"Alex Chen <{SENDER}>", "a large message", text + end), timeout=300)
+        expect(code == want, f"the administrator's script answers 90 MB {'with' if end else 'without'} what it "
+                             f"looks for {code} {answer[:60]!r} in {time.time() - started:.0f} s")
+    at_data({"match": {}, "else": "false"})
 
 
 def handshake(port, *options):
@@ -452,6 +475,7 @@ def main():
     check_unfinished(patched)
     check_connections(patched)
     check_sieve(patched)
+    check_system_script()
     # Last: a server that dies of the deliveries does so again after every restart
     check_deliveries(patched)
     if FAILURES:
